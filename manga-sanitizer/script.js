@@ -1,850 +1,954 @@
 'use strict';
-// Manga Sanitizer v13.0 — single-file build (drop-in replacement for the v12 script.js).
+// Manga Sanitizer v14 — anime-specific detector (YOLOv8, deepghs/anime_censor_detection v1.0_n, MIT),
+// box-level censoring, a full review viewer with box editing, and on-demand export.
 (() => {
-  const VERSION = 'v13.0';
+  const VERSION = 'v14.0';
   const $ = (id) => document.getElementById(id);
+  const qs = (s, r = document) => r.querySelector(s);
 
-  // ───────────────────────── Logging (batched + capped, avoids O(n²) textContent growth) ─────────────────────────
-  const LOG_MAX = 600;
-  const logLines = [($('log') && $('log').textContent) || ''];
+  // ───────────────────────── Log & toast ─────────────────────────
+  const LOG_MAX = 500, logLines = [];
   let logQueued = false;
-  function flushLog() {
-    logQueued = false;
-    const el = $('log'); if (!el) return;
-    if (logLines.length > LOG_MAX) logLines.splice(0, logLines.length - LOG_MAX);
-    el.textContent = logLines.join('\n');
-    el.scrollTop = el.scrollHeight;
-  }
   function log(m) {
     logLines.push(String(m));
     if (logLines.length > LOG_MAX * 2) logLines.splice(0, logLines.length - LOG_MAX);
-    if (!logQueued) { logQueued = true; (window.requestAnimationFrame || setTimeout)(flushLog); }
+    if (!logQueued) {
+      logQueued = true;
+      requestAnimationFrame(() => {
+        logQueued = false;
+        if (logLines.length > LOG_MAX) logLines.splice(0, logLines.length - LOG_MAX);
+        const el = $('log'); el.textContent = `Manga Sanitizer ${VERSION} console.\n` + logLines.join('\n'); el.scrollTop = el.scrollHeight;
+      });
+    }
   }
-  const setPhase = (t, s) => { $('phaseText').textContent = t; if (s !== undefined) $('speedText').textContent = s; };
+  let toastTimer = 0;
+  function toast(msg, ms = 2600) {
+    const t = $('toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), ms);
+  }
 
-  // ───────────────────────── Cooperative scheduling ─────────────────────────
-  // Yield only when the time budget is spent (setTimeout(0) per step costs ≥4 ms each once nested).
+  // ───────────────────────── Scheduling ─────────────────────────
   const yieldNow = (typeof scheduler !== 'undefined' && typeof scheduler.yield === 'function')
     ? () => scheduler.yield()
-    : (() => {
-      const ch = new MessageChannel(), q = [];
-      ch.port1.onmessage = () => { const r = q.shift(); if (r) r(); };
-      return () => new Promise((r) => { q.push(r); ch.port2.postMessage(0); });
-    })();
+    : (() => { const ch = new MessageChannel(), q = []; ch.port1.onmessage = () => { const r = q.shift(); if (r) r(); }; return () => new Promise((r) => { q.push(r); ch.port2.postMessage(0); }); })();
   let lastYield = performance.now();
-  async function maybeYield(budgetMs = 12) {
-    if (performance.now() - lastYield >= budgetMs) { await yieldNow(); lastYield = performance.now(); }
-  }
+  async function maybeYield(budget = 10) { if (performance.now() - lastYield >= budget) { await yieldNow(); lastYield = performance.now(); } }
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  function withTimeout(p, ms, what) {
-    let t; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out after ${ms / 1000}s`)), ms); })])
-      .finally(() => clearTimeout(t));
-  }
+  const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
 
   // ───────────────────────── Constants ─────────────────────────
-  const IN = 224;                      // model input size
-  const WORK_MAX = 1400;               // working resolution for scanning/censoring
-  const MAX_VAULT_BYTES = 350 * 1048576;
-  const MAX_IMAGE_PIXELS = 25_000_000;
-  const CELL_FACTOR = 0.65;            // zone threshold = page threshold × this
-  const JPEG_Q = 0.9;
-  const CRISP_FILTER = 'contrast(1.18) brightness(1.02)';
-  const CANVAS_FILTER_OK = typeof CanvasRenderingContext2D !== 'undefined' && 'filter' in CanvasRenderingContext2D.prototype;
-  // NSFWJS MobileNetV2 classes: 0 Drawing, 1 Hentai, 2 Neutral, 3 Porn, 4 Sexy
-  const FLAG_CLASSES = [1, 3, 4];
-  const LOCAL_MODEL_URL = 'model/model.json';
-  const MODEL_URLS = [
-    'https://cdn.jsdelivr.net/gh/infinitered/nsfwjs@v4.4.0/models/mobilenet_v2/model.json',
-    'https://raw.githubusercontent.com/infinitered/nsfwjs/v4.4.0/models/mobilenet_v2/model.json',
-    'https://cdn.jsdelivr.net/gh/infinitered/nsfwjs@master/models/mobilenet_v2/model.json',
-    'https://raw.githubusercontent.com/infinitered/nsfwjs/master/models/mobilenet_v2/model.json'
-  ];
-  // Full page, two halves each way, four corners, and center (overlapping 55% windows).
-  const OVERLAP_WINDOWS = [
-    { x: 0, y: 0, w: 1, h: 1 }, { x: 0, y: 0, w: 1, h: 0.55 }, { x: 0, y: 0.45, w: 1, h: 0.55 },
-    { x: 0, y: 0, w: 0.55, h: 1 }, { x: 0.45, y: 0, w: 0.55, h: 1 },
-    { x: 0, y: 0, w: 0.55, h: 0.55 }, { x: 0.45, y: 0, w: 0.55, h: 0.55 },
-    { x: 0, y: 0.45, w: 0.55, h: 0.55 }, { x: 0.45, y: 0.45, w: 0.55, h: 0.55 }, { x: 0.2, y: 0.2, w: 0.6, h: 0.6 }
-  ];
-  const SAMPLE_OFFSETS = Array.from({ length: 1024 }, (_, i) => i * 196);
-  const MIME_EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'image/bmp': '.bmp', 'image/avif': '.avif' };
+  const CLASS_LABELS = ['Nipples', 'Penis', 'Vulva'];
+  const DETECTOR_LOCAL = 'detector/censor_detect_v1.0_n.wasm'; // ONNX model bytes (named .wasm so the artifact host will serve it)
+  const DETECTOR_REMOTE = 'https://huggingface.co/deepghs/anime_censor_detection/resolve/main/censor_detect_v1.0_n/model.onnx';
+  const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+  const ORT_WASM_LOCAL = 'ort/ort-wasm-simd-threaded.wasm';
+  const INFER_MAX = 640, ALIGN = 32;
+  const MIN_KEEP = 0.10;        // detections kept for review (switched on only when ≥ sensitivity)
+  const MAYBE_FACTOR = 0.5;     // "Maybe" tab: something between 50% and 100% of the sensitivity
+  const BOX_PAD = 0.14;         // cover a little beyond the detected box
+  const MAX_VAULT_BYTES = 600 * 1048576;
+  const MAX_IMAGE_PIXELS = 40_000_000;
+  const VIEW_MAX = 2600;        // viewer decodes big pages at most this size
+  const THUMB_W = 360;
+  const JPEG_Q = 0.92;
   const IMG_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif)$/i;
+  const MIME_EXT = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif' };
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
   // ───────────────────────── State ─────────────────────────
-  const S = { model: null, neural: false, zipReady: false, scanning: false, importing: false, testing: false, stop: false, paused: false, gen: 0 };
-  let vault = [];                 // { id, name, size, hash, blob }
-  let bundles = {};               // bIdx -> bundle state
-  let latestManifest = 'Run a scan first.';
-  let importSeq = 0;
+  const S = { session: null, inName: '', outName: '', engine: '', ready: false, importing: false, scanning: false, building: false,
+    stop: false, paused: false, gen: 0, filter: 'flagged', scanned: false, exportBuilt: false, exportStale: false };
+  let vault = [];        // { id, name, size, hash, blob }
+  let records = [];      // scan results, one per page
+  let importSeq = 0, boxSeq = 0;
+  const thumbUrls = new Map();   // record id -> object URL
+  const vaultThumbUrls = new Map();
 
-  // ───────────────────────── Object URL tracking ─────────────────────────
-  const liveUrls = new Set();
-  function makeUrl(blob) { const u = URL.createObjectURL(blob); liveUrls.add(u); return u; }
-  function revokeUrl(u) { if (u && liveUrls.delete(u)) URL.revokeObjectURL(u); }
-  function revokeAllUrls() { liveUrls.forEach((u) => URL.revokeObjectURL(u)); liveUrls.clear(); }
-
-  // ───────────────────────── Canvases ─────────────────────────
-  const mkCanvas = (w = 1, h = 1) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
-  const pageC = mkCanvas(), outC = mkCanvas(), overlayC = mkCanvas(), pixC = mkCanvas(8, 8);
-  const fullC = mkCanvas(), stampC = mkCanvas(), stitchC = mkCanvas(), batchC = mkCanvas(IN, IN);
-  const pageCtx = pageC.getContext('2d'), outCtx = outC.getContext('2d'), overlayCtx = overlayC.getContext('2d');
-  const pixCtx = pixC.getContext('2d'), fullCtx = fullC.getContext('2d'), stampCtx = stampC.getContext('2d'), stitchCtx = stitchC.getContext('2d');
+  const mk = (w = 1, h = 1) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+  const inC = mk(), inCtx = inC.getContext('2d', { willReadFrequently: true });
+  const workC = mk(), workCtx = workC.getContext('2d');
+  const pixC = mk(8, 8), pixCtx = pixC.getContext('2d');
+  const stitchC = mk(), stitchCtx = stitchC.getContext('2d');
   const prevCtx = $('previewCanvas').getContext('2d');
-  let batchCtx = null; // created lazily once we know whether CPU readback (heuristic) is needed
-  const getBatchCtx = () => batchCtx || (batchCtx = batchC.getContext('2d', { willReadFrequently: !S.neural }));
 
-  // ───────────────────────── Small helpers ─────────────────────────
-  function splitName(name) { const d = name.lastIndexOf('.'); return d > 0 ? [name.slice(0, d), name.slice(d)] : [name, '']; }
-  function uniqueName(name, used) {
-    const [stem, ext] = splitName(name); let cand = name, n = 2;
-    while (used.has(cand)) cand = `${stem}_${n++}${ext}`;
-    used.add(cand); return cand;
-  }
+  // ───────────────────────── Helpers ─────────────────────────
+  function splitName(n) { const d = n.lastIndexOf('.'); return d > 0 ? [n.slice(0, d), n.slice(d)] : [n, '']; }
   const safeFile = (s) => s.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const guessType = (name) => { const e = (splitName(name)[1] || '').toLowerCase(); return e === '.png' ? 'image/png' : e === '.webp' ? 'image/webp' : e === '.gif' ? 'image/gif' : 'image/jpeg'; };
-  const extFor = (blob, fallbackName) => MIME_EXT[blob.type] || splitName(fallbackName)[1] || '.jpg';
-  const xmlEsc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
+  function uniqueName(name, used) { const [stem, ext] = splitName(name); let c = name, n = 2; while (used.has(c)) c = `${stem}_${n++}${ext}`; used.add(c); return c; }
   const closeBmp = (b) => { if (b && typeof b.close === 'function') b.close(); };
   const fmtMB = (b) => (b / 1048576).toFixed(b >= 10485760 ? 1 : 2);
-
-  // ───────────────────────── Saving files ─────────────────────────
-  // In a normal browser the link's href + download attribute save the file. Inside the Claude artifact
-  // viewer, direct downloads are blocked, so the click goes through its "downloads" save prompt instead.
-  const inClaudeViewer = () => Boolean(window.claude && typeof window.claude.use === 'function');
-  const viewerName = (name) => name.replace(/\.cbz$/i, '.zip'); // .cbz isn't on the viewer's allowed list
-  function wireSave(a, getBlob, getName) {
-    a.addEventListener('click', async (e) => {
-      if (!inClaudeViewer()) return;
-      e.preventDefault();
-      const blob = getBlob(); if (!blob) return;
-      let dl = null;
-      try { dl = await window.claude.use('downloads'); } catch (err) { dl = null; }
-      if (!dl) { log('⚠️ Saving files is not available in this view. Open the page in a full browser tab to download.'); return; }
-      const name = viewerName(getName());
-      try { await dl.save({ filename: name, data: blob }); log(`💾 Saved ${name}`); }
-      catch (err) {
-        const code = err && err.code;
-        if (code === 'declined') return;
-        if (code === 'host_unavailable') log('⚠️ This app cannot save files. Open the page in a browser or on a computer to download.');
-        else if (code === 'rate_limited') log('⏳ A save prompt is already open. Finish it, then try again.');
-        else log(`⚠️ Could not save ${name}: ${(err && (err.message || code)) || 'unknown error'}`);
-      }
-    });
-  }
-
-  function drawContain(ctx, src, sw, sh, dx, dy, dw, dh, bg = '#000') {
-    ctx.fillStyle = bg; ctx.fillRect(dx, dy, dw, dh);
-    const s = Math.min(dw / Math.max(1, sw), dh / Math.max(1, sh));
-    const rw = Math.round(sw * s), rh = Math.round(sh * s);
-    ctx.drawImage(src, 0, 0, sw, sh, dx + Math.floor((dw - rw) / 2), dy + Math.floor((dh - rh) / 2), rw, rh);
-  }
+  const pct = (v) => `${Math.round(v * 100)}%`;
+  const guessType = (n) => { const e = splitName(n)[1].toLowerCase(); return e === '.png' ? 'image/png' : e === '.webp' ? 'image/webp' : e === '.gif' ? 'image/gif' : 'image/jpeg'; };
+  const xmlEsc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
 
   async function toJpeg(canvas, q = JPEG_Q) {
-    const b = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', q)); // pixels are snapshotted synchronously
-    if (!b) throw new Error('Canvas toBlob() returned null (canvas too large or out of memory)');
+    const b = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', q));
+    if (!b) throw new Error('Could not encode image (out of memory?)');
     return b;
   }
-
-  async function decodeBlob(blob, name) {
+  async function decodeBlob(blob, opts) {
     if (typeof createImageBitmap === 'function') {
-      try { return await createImageBitmap(blob); } catch (e) { /* fall through to <img> */ }
+      try { return opts ? await createImageBitmap(blob, opts) : await createImageBitmap(blob); } catch (e) { /* fall back */ }
     }
     const url = URL.createObjectURL(blob);
-    try {
-      const img = new Image(); img.decoding = 'async'; img.src = url;
-      await img.decode();
-      if (!img.naturalWidth) throw new Error('empty');
-      return img;
-    } catch (e) { throw new Error(`Corrupt or unsupported image: ${name}`); }
+    try { const img = new Image(); img.src = url; await img.decode(); if (!img.naturalWidth) throw new Error('empty'); return img; }
+    catch (e) { throw new Error('Corrupt or unsupported image'); }
     finally { URL.revokeObjectURL(url); }
   }
   const dims = (b) => [b.naturalWidth || b.width, b.naturalHeight || b.height];
-
-  // ───────────────────────── Hashing (native SHA-256; FNV fallback + byte compare) ─────────────────────────
-  const subtle = globalThis.crypto && globalThis.crypto.subtle;
-  async function hashBuffer(buf) {
-    if (subtle) {
-      try {
-        const d = new Uint8Array(await subtle.digest('SHA-256', buf));
-        let hex = ''; for (let i = 0; i < d.length; i++) hex += d[i].toString(16).padStart(2, '0');
-        return 'sha256:' + hex;
-      } catch (e) { /* insecure context etc. */ }
-    }
-    const u8 = new Uint8Array(buf); let h = 2166136261;
-    for (let start = 0; start < u8.length; start += 1 << 20) {
-      const end = Math.min(start + (1 << 20), u8.length);
-      for (let i = start; i < end; i++) { h ^= u8[i]; h = Math.imul(h, 16777619); }
-      await maybeYield();
-    }
-    return `fnv:${u8.length}_${h >>> 0}`;
+  // Decode scaled to fit maxSide (fast path keeps memory low for thumbnails / the viewer).
+  async function decodeFit(blob, w, h, maxSide) {
+    const s = Math.min(1, maxSide / Math.max(w, h));
+    if (s >= 1) return decodeBlob(blob);
+    return decodeBlob(blob, { resizeWidth: Math.max(1, Math.round(w * s)), resizeHeight: Math.max(1, Math.round(h * s)), resizeQuality: 'high' });
   }
-  async function blobEqualsBuffer(blob, buf) {
-    if (blob.size !== buf.byteLength) return false;
-    const a = new Uint8Array(await blob.arrayBuffer()), b = new Uint8Array(buf);
-    for (let i = 0; i < a.length; i++) { if (a[i] !== b[i]) return false; if ((i & 0xfffff) === 0) await maybeYield(); }
+  function loadScript(src) {
+    return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error(`Could not load ${src}`)); document.head.appendChild(s); });
+  }
+
+  // ───────────────────────── Saving files ─────────────────────────
+  const inClaudeViewer = () => Boolean(window.claude && typeof window.claude.use === 'function');
+  async function saveFile(blob, name) {
+    if (inClaudeViewer()) {
+      let dl = null; try { dl = await window.claude.use('downloads'); } catch (e) { dl = null; }
+      if (!dl) { toast('Saving is not available here. Open the page in a full browser tab.'); return false; }
+      const fname = name.replace(/\.cbz$/i, '.zip');
+      try { await dl.save({ filename: fname, data: blob }); toast(`Saved ${fname}`); return true; }
+      catch (err) {
+        const code = err && err.code;
+        if (code === 'declined') return false;
+        if (code === 'host_unavailable') toast('This app cannot save files. Open the page in a browser or on a computer.', 4000);
+        else if (code === 'rate_limited') toast('A save prompt is already open. Finish it first.');
+        else toast(`Could not save: ${(err && (err.message || code)) || 'unknown error'}`, 4000);
+        return false;
+      }
+    }
+    const u = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = u; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 60000);
+    toast(`Downloading ${name}`);
     return true;
   }
 
-  // ───────────────────────── UI state ─────────────────────────
-  const LOCKABLE = ['imgPicker', 'clearVaultBtn', 'runTestsBtn', 'layoutSelect', 'bundleSelect', 'modeSelect', 'formatSelect',
-    'threshSlider', 'exportTitleInput', 'regionScanCheck', 'crispTextCheck', 'stampPageCheck', 'fallbackOverrideCheck'];
-  function setControlsLocked(locked) {
-    S.scanning = locked;
-    LOCKABLE.forEach((id) => { const el = $(id); if (el) el.disabled = locked; });
-    $('pauseBtn').style.display = locked ? 'block' : 'none';
-    $('stopBtn').style.display = locked ? 'block' : 'none';
-    if (!locked) { S.paused = false; $('pauseBtn').textContent = '⏸️ Pause'; }
-    updateScanBtnState();
+  // ───────────────────────── Settings (live) ─────────────────────────
+  function settings() {
+    return {
+      classes: [0, 1, 2].filter((i) => $('cls' + i).checked),
+      mode: qs('input[name="mode"]:checked').value,
+      thresh: Number($('threshSlider').value) / 100,
+      deep: $('deepScanCheck').checked
+    };
   }
-  function updateScanBtnState() {
-    const btn = $('startBtn');
-    const detectorOk = S.neural || $('fallbackOverrideCheck').checked;
-    btn.disabled = !(!S.scanning && !S.importing && !S.testing && vault.length > 0 && S.zipReady && detectorOk);
-    if (!S.zipReady) btn.textContent = '❌ Scanning Disabled (fflate ZIP Library Missing)';
-    else if (!detectorOk) btn.textContent = '🔒 Scanning Locked (Neural AI Offline — See Warning Above)';
-    else if (S.importing) btn.textContent = '⏳ Importing pages…';
-    else if (S.scanning) btn.textContent = '🔍 Scanning…';
-    else btn.textContent = vault.length ? `🚀 Start Verified Scan (${vault.length} pages)` : '🚀 Start Verified Scan (Add pages first)';
-  }
-  $('fallbackOverrideCheck').addEventListener('change', updateScanBtnState);
+  function threshHint(v) { return v <= 18 ? 'Catches more, more false alarms' : v <= 34 ? 'Balanced (recommended)' : 'Fewer false alarms, may miss some'; }
 
-  // Safe DOM rendering (no innerHTML with user filenames).
-  const VAULT_SHOW = 50;
-  function renderVaultUI() {
-    const totalB = vault.reduce((s, x) => s + x.size, 0);
-    $('vaultTitle').textContent = `🗄️ Vault: ${vault.length} page(s) (${(totalB / 1048576).toFixed(1)} / 350 MB)`;
-    $('vaultBar').style.width = Math.min(100, (totalB / MAX_VAULT_BYTES) * 100).toFixed(1) + '%';
-    const listEl = $('vaultFileList'); listEl.textContent = '';
-    if (!vault.length) { listEl.textContent = 'No pages loaded yet.'; updateScanBtnState(); return; }
-    const frag = document.createDocumentFragment();
-    vault.slice(0, VAULT_SHOW).forEach((v, i) => {
-      const row = document.createElement('div'); row.className = 'file-item';
-      const span = document.createElement('span'); span.textContent = `#${i + 1} ${v.name} (${(v.size / 1024).toFixed(0)}KB)`;
-      const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn-sm'; btn.textContent = '❌';
-      btn.setAttribute('aria-label', `Remove ${v.name}`);
-      btn.addEventListener('click', () => { if (!S.scanning && !S.importing) { vault = vault.filter((x) => x.id !== v.id); renderVaultUI(); } });
-      row.append(span, btn); frag.appendChild(row);
-    });
-    if (vault.length > VAULT_SHOW) {
-      const more = document.createElement('div'); more.style.marginTop = '4px';
-      more.textContent = `…and ${vault.length - VAULT_SHOW} more page(s).`; frag.appendChild(more);
-    }
-    listEl.appendChild(frag);
-    updateScanBtnState();
-  }
-
-  function resetResultsUI(msg) {
-    S.gen++; bundles = {}; revokeAllUrls();
-    $('progressFill').style.width = '0%';
-    $('downloadContainer').textContent = '';
-    $('galleryContainer').textContent = msg || '';
-    $('flaggedList').textContent = msg || '';
-    ['flaggedCount', 'sheetCount', 'statClean', 'statFlag', 'statSaved'].forEach((id) => { $(id).textContent = '0'; });
-    $('statSpeed').textContent = '0.0/s';
-    latestManifest = 'Run a scan first.';
-  }
-
-  $('clearVaultBtn').addEventListener('click', () => {
-    if (S.scanning || S.importing) return;
-    vault = []; resetResultsUI('Cleared.');
-    log('🗑️ Cleared vault and released all temporary image URLs.'); renderVaultUI();
-  });
-
-  // ───────────────────────── Import ─────────────────────────
-  const looksLikeImage = (f) => (f.type && f.type.startsWith('image/')) || IMG_EXT_RE.test(f.name);
-
-  $('imgPicker').addEventListener('change', async (e) => {
-    const inp = e.target, files = Array.from(inp.files || []);
-    inp.value = '';
-    if (!files.length || S.importing || S.scanning) return;
-    S.importing = true; updateScanBtnState();
-    const byHash = new Map();
-    vault.forEach((v) => { if (!byHash.has(v.hash)) byHash.set(v.hash, []); byHash.get(v.hash).push(v); });
-    let curBytes = vault.reduce((s, x) => s + x.size, 0), add = 0, dup = 0, fail = 0;
-    try {
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        setPhase(`📥 Importing ${i + 1}/${files.length}`, f.name);
-        try {
-          if (!f.size) throw new Error('0 bytes');
-          if (!looksLikeImage(f)) throw new Error('not an image file');
-          if (curBytes + f.size > MAX_VAULT_BYTES) { fail++; log(`⚠️ 350 MB vault limit reached; skipped ${f.name}`); continue; }
-          const buf = await f.arrayBuffer();
-          const hash = await hashBuffer(buf), matches = byHash.get(hash) || [];
-          let isDup = false;
-          if (matches.length) {
-            if (hash.startsWith('sha256:')) isDup = true;
-            else for (const m of matches) { if (await blobEqualsBuffer(m.blob, buf)) { isDup = true; break; } }
-          }
-          if (isDup) { dup++; log(`⏭️ Content-duplicate skipped: ${f.name}`); continue; }
-          // Decoding is deferred to the scan; the bytes live in browser Blob storage, not the JS heap.
-          const item = { id: `p_${Date.now().toString(36)}_${++importSeq}`, name: f.name, size: buf.byteLength, hash, blob: new Blob([buf], { type: f.type || guessType(f.name) }) };
-          if (!byHash.has(hash)) byHash.set(hash, []);
-          byHash.get(hash).push(item);
-          vault.push(item); curBytes += item.size; add++;
-        } catch (err) { fail++; log(`❌ Rejected ${f.name}: ${err.message}`); }
-        finally { $('vaultBar').style.width = Math.round(((i + 1) / files.length) * 100) + '%'; await maybeYield(); }
+  // ───────────────────────── Detector ─────────────────────────
+  async function fetchWithProgress(url, onProgress) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const total = Number(r.headers.get('content-length')) || 0;
+    if (!r.body || !total) return new Uint8Array(await r.arrayBuffer());
+    const out = new Uint8Array(total), reader = r.body.getReader(); let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      if (got + value.length > out.length) { // content-length was compressed size; fall back to growing buffer
+        const chunks = [out.subarray(0, got), value]; got += value.length;
+        for (;;) { const n = await reader.read(); if (n.done) break; chunks.push(n.value); got += n.value.length; }
+        const all = new Uint8Array(got); let o = 0; for (const c of chunks) { all.set(c, o); o += c.length; } return all;
       }
-    } finally {
-      S.importing = false;
-      vault.sort((a, b) => collator.compare(a.name, b.name));
-      renderVaultUI();
-      const msg = `📌 Import: +${add} added | ${dup} duplicate | ${fail} rejected (Total: ${vault.length})`;
-      $('pickerStatus').textContent = msg; setPhase(msg, 'Ready to scan.'); log(msg);
+      out.set(value, got); got += value.length; onProgress(got / total);
     }
-  });
-
-  // ───────────────────────── Detector (batched inference) ─────────────────────────
-  function ensureBatch(n) { if (batchC.height < n * IN) batchC.height = n * IN; return getBatchCtx(); }
-  function drawSlot(ctx, slot, src, sx, sy, sw, sh) {
-    const y = slot * IN; sw = Math.max(1, sw); sh = Math.max(1, sh);
-    ctx.fillStyle = '#000'; ctx.fillRect(0, y, IN, IN);
-    const s = Math.min(IN / sw, IN / sh), rw = Math.max(1, Math.round(sw * s)), rh = Math.max(1, Math.round(sh * s));
-    ctx.drawImage(src, sx, sy, sw, sh, (IN - rw) >> 1, y + ((IN - rh) >> 1), rw, rh);
+    return got === total ? out : out.subarray(0, got);
   }
-  // Scores slots 0..n-1 of the batch canvas in ONE forward pass. Returns Float32Array of flag scores.
-  async function scoreSlots(n) {
-    if (S.neural && S.model) {
-      const out = tf.tidy(() => {
-        let px = tf.browser.fromPixels(batchC);
-        if (batchC.height !== n * IN) px = px.slice([0, 0, 0], [n * IN, IN, 3]);
-        const x = px.reshape([n, IN, IN, 3]).toFloat().div(255);
-        return S.model.predict(x).gather(FLAG_CLASSES, 1).sum(1);
-      });
-      try { return await out.data(); } finally { out.dispose(); }
+  async function urlAvailable(url) {
+    try { const r = await fetch(url, { method: 'HEAD' }); if (r.ok) return true; } catch (e) { /* try GET */ }
+    try { const ctl = new AbortController(), r = await fetch(url, { signal: ctl.signal }); const ok = r.ok; ctl.abort(); return ok; } catch (e) { return false; }
+  }
+
+  function setEngine(state, text) {
+    const chip = $('engineChip'); chip.className = `chip chip-${state}`; $('engineText').textContent = text;
+  }
+
+  async function initDetector() {
+    if (!window.ort) throw new Error('ONNX Runtime did not load (check your connection).');
+    const httpPage = location.protocol === 'http:' || location.protocol === 'https:';
+    const localWasm = httpPage && await urlAvailable(ORT_WASM_LOCAL);
+    ort.env.wasm.numThreads = 1;
+    ort.env.wasm.proxy = false;
+    ort.env.wasm.wasmPaths = localWasm ? { mjs: ORT_CDN + 'ort-wasm-simd-threaded.mjs', wasm: new URL(ORT_WASM_LOCAL, location.href).href } : ORT_CDN;
+
+    let bytes = null;
+    const sources = (httpPage ? [DETECTOR_LOCAL] : []).concat(DETECTOR_REMOTE);
+    for (const src of sources) {
+      try {
+        bytes = await fetchWithProgress(src, (p) => setEngine('wait', `Downloading detector… ${Math.round(p * 100)}%`));
+        log(`Detector model loaded from ${src === DETECTOR_LOCAL ? 'this page' : new URL(src).host} (${fmtMB(bytes.length)} MB).`);
+        break;
+      } catch (e) { if (src !== DETECTOR_LOCAL) log(`Detector download failed (${src}): ${e.message}`); }
     }
-    const ctx = getBatchCtx(), res = new Float32Array(n);
-    for (let k = 0; k < n; k++) {
-      const d = ctx.getImageData(0, k * IN, IN, IN).data; let hits = 0;
-      for (const i of SAMPLE_OFFSETS) if (d[i] > 95 && d[i + 1] > 40 && d[i] > d[i + 1] + 15) hits++;
-      res[k] = hits / SAMPLE_OFFSETS.length;
+    if (!bytes) throw new Error('Could not download the detector model.');
+    setEngine('wait', 'Starting detector…');
+
+    const tryCreate = async (eps) => {
+      const s = await ort.InferenceSession.create(bytes.slice(), { executionProviders: eps, graphOptimizationLevel: 'all' });
+      const inName = s.inputNames[0], outName = s.outputNames[0];
+      const probe = new ort.Tensor('float32', new Float32Array(3 * 64 * 64), [1, 3, 64, 64]);
+      const out = (await s.run({ [inName]: probe }))[outName];
+      if (out.dims.length !== 3 || out.dims[1] !== 7) throw new Error(`unexpected output shape [${out.dims}]`);
+      return { s, inName, outName };
+    };
+    let res = null;
+    try { res = await tryCreate(['wasm']); S.engine = `WebAssembly${localWasm ? '' : ' (CDN)'}`; }
+    catch (e) {
+      log(`WebAssembly engine failed: ${e.message}. Trying WebGL…`);
+      await loadScript(ORT_CDN + 'ort.webgl.min.js');
+      res = await tryCreate(['webgl']); S.engine = 'WebGL';
+    }
+    S.session = res.s; S.inName = res.inName; S.outName = res.outName; S.ready = true;
+    setEngine('ok', 'Anime detector ready');
+    log(`Detector ready on ${S.engine}. Classes: ${CLASS_LABELS.join(', ')}.`);
+  }
+
+  // Run the detector on one region of a page. Returns boxes in page pixel coordinates.
+  async function detectRegion(src, rx, ry, rw, rh) {
+    const r = Math.min(1, INFER_MAX / Math.max(rw, rh));
+    const nw = Math.max(ALIGN, Math.ceil((rw * r) / ALIGN) * ALIGN), nh = Math.max(ALIGN, Math.ceil((rh * r) / ALIGN) * ALIGN);
+    inC.width = nw; inC.height = nh;
+    inCtx.imageSmoothingQuality = 'high';
+    inCtx.drawImage(src, rx, ry, rw, rh, 0, 0, nw, nh);
+    const d = inCtx.getImageData(0, 0, nw, nh).data, n = nw * nh, f = new Float32Array(3 * n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) { f[i] = d[p] / 255; f[n + i] = d[p + 1] / 255; f[2 * n + i] = d[p + 2] / 255; }
+    const t = new ort.Tensor('float32', f, [1, 3, nh, nw]);
+    const out = (await S.session.run({ [S.inName]: t }))[S.outName];
+    const res = decodeYolo(out.data, out.dims[1], out.dims[2], rx, ry, rw / nw, rh / nh);
+    if (out.dispose) out.dispose();
+    return res;
+  }
+  // YOLOv8 head: [4 + C, N] channel-major (cx, cy, w, h, class scores...).
+  function decodeYolo(data, C, N, ox, oy, sx, sy) {
+    const res = [];
+    for (let i = 0; i < N; i++) {
+      let best = -1, bs = 0;
+      for (let c = 4; c < C; c++) { const v = data[c * N + i]; if (v > bs) { bs = v; best = c - 4; } }
+      if (bs < MIN_KEEP) continue;
+      const cx = data[i], cy = data[N + i], w = data[2 * N + i], h = data[3 * N + i];
+      res.push({ cls: best, score: bs, x: ox + (cx - w / 2) * sx, y: oy + (cy - h / 2) * sy, w: w * sx, h: h * sy });
     }
     return res;
   }
-
-  // Draw a decoded page once at working resolution; all crops are taken from this smaller canvas.
-  function preparePage(bmp) {
-    const [ow, oh] = dims(bmp), s = Math.min(1, WORK_MAX / Math.max(ow, oh));
-    const w = Math.max(1, Math.round(ow * s)), h = Math.max(1, Math.round(oh * s));
-    pageC.width = w; pageC.height = h;
-    pageCtx.imageSmoothingQuality = 'high';
-    pageCtx.drawImage(bmp, 0, 0, w, h);
-    return { w, h };
+  function overlap(a, b) {
+    const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)), iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    const inter = ix * iy, aa = a.w * a.h, ba = b.w * b.h;
+    return { iou: inter / Math.max(1e-6, aa + ba - inter), cover: inter / Math.max(1e-6, Math.min(aa, ba)) };
   }
-
-  async function evalPage(w, h, multi) {
-    const wins = multi ? OVERLAP_WINDOWS : OVERLAP_WINDOWS.slice(0, 1);
-    const ctx = ensureBatch(wins.length);
-    wins.forEach((win, i) => drawSlot(ctx, i, pageC, win.x * w, win.y * h, win.w * w, win.h * h));
-    drawContain(prevCtx, pageC, w, h, 0, 0, prevCtx.canvas.width, prevCtx.canvas.height);
-    const sc = await scoreSlots(wins.length);
-    let max = 0; for (let i = 0; i < sc.length; i++) if (sc[i] > max) max = sc[i];
-    return max;
-  }
-
-  function gridCells(w, h) {
-    const bw = Math.floor(w / 4), bh = Math.floor(h / 4), padX = Math.round(bw * 0.12), padY = Math.round(bh * 0.12), cells = [];
-    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
-      const x = c * bw, y = r * bh, cw = c === 3 ? w - x : bw, ch = r === 3 ? h - y : bh;
-      const px = Math.max(0, x - padX), py = Math.max(0, y - padY);
-      cells.push({ px, py, pw: Math.min(w - px, cw + padX * 2), ph: Math.min(h - py, ch + padY * 2) });
+  function mergeBoxes(dets) {
+    dets.sort((a, b) => b.score - a.score);
+    const keep = [];
+    for (const d of dets) {
+      if (!keep.some((k) => { if (k.cls !== d.cls) return false; const o = overlap(k, d); return o.iou > 0.45 || o.cover > 0.75; })) keep.push(d);
     }
-    return cells;
+    return keep;
+  }
+  function positions(len, size, step) { if (size >= len) return [0]; const a = []; for (let p = 0; ; p += step) { if (p + size >= len) { a.push(len - size); break; } a.push(p); } return a; }
+  function pageRegions(w, h, deep) {
+    const regs = [{ x: 0, y: 0, w, h }];
+    const long = Math.max(w, h), short = Math.min(w, h), tall = long / short >= 2.2;
+    if (!tall && (!deep || long <= 900)) return regs;
+    const size = Math.round(short * (tall && !deep ? 1 : 0.6)), step = Math.round(size * 0.75);
+    for (const y of positions(h, size, step)) for (const x of positions(w, size, step)) regs.push({ x, y, w: Math.min(size, w), h: Math.min(size, h) });
+    return regs.slice(0, 48);
+  }
+  async function detectPage(bmp, w, h, deep) {
+    let all = [];
+    for (const r of pageRegions(w, h, deep)) { all = all.concat(await detectRegion(bmp, r.x, r.y, r.w, r.h)); await maybeYield(); }
+    return mergeBoxes(all).map((d) => ({ id: ++boxSeq, cls: d.cls, score: d.score, x: d.x, y: d.y, w: d.w, h: d.h, manual: false, user: null }));
   }
 
-  function applyCensor(ctx, mode, b) {
-    if (mode === 'censor_blur') {
-      const pw = Math.max(2, Math.min(32, Math.round(b.pw / 12))), ph = Math.max(2, Math.min(32, Math.round(b.ph / 12)));
-      pixC.width = pw; pixC.height = ph;
-      pixCtx.drawImage(pageC, b.px, b.py, b.pw, b.ph, 0, 0, pw, ph);
-      ctx.imageSmoothingEnabled = false; ctx.drawImage(pixC, 0, 0, pw, ph, b.px, b.py, b.pw, b.ph); ctx.imageSmoothingEnabled = true;
-    } else if (mode === 'censor_mist') {
-      ctx.fillStyle = '#ffffff'; ctx.fillRect(b.px, b.py, b.pw, b.ph);
-      ctx.strokeStyle = '#cccccc'; ctx.lineWidth = 2; ctx.strokeRect(b.px + 2, b.py + 2, b.pw - 4, b.ph - 4);
-    } else {
-      ctx.fillStyle = '#000000'; ctx.fillRect(b.px, b.py, b.pw, b.ph);
+  // ───────────────────────── Page status ─────────────────────────
+  function boxOn(b, st) { return b.user != null ? b.user : (st.classes.includes(b.cls) && b.score >= st.thresh); }
+  const activeBoxes = (rec, st) => rec.boxes.filter((b) => boxOn(b, st));
+  function statusOf(rec, st) {
+    if (rec.error) return 'error';
+    if (rec.decision === 'remove') return 'removed';
+    if (rec.decision === 'original') return 'original';
+    if (activeBoxes(rec, st).length) return st.mode === 'remove' ? 'removed' : 'covered';
+    return 'clean';
+  }
+  const isMaybe = (rec, st) => statusOf(rec, st) === 'clean' && rec.boxes.some((b) => b.user == null && !b.manual && st.classes.includes(b.cls) && b.score >= st.thresh * MAYBE_FACTOR);
+  function inFilter(rec, st, f) {
+    const s = statusOf(rec, st);
+    if (f === 'flagged') return s === 'covered' || s === 'original';
+    if (f === 'removed') return s === 'removed';
+    if (f === 'maybe') return isMaybe(rec, st);
+    return true;
+  }
+  function renderSig(rec, st) {
+    const s = statusOf(rec, st);
+    if (s !== 'covered') return s;
+    return st.mode + ':' + activeBoxes(rec, st).map((b) => `${b.id}`).join(',');
+  }
+  function describe(rec, st) {
+    const s = statusOf(rec, st);
+    if (s === 'error') return rec.error;
+    const on = activeBoxes(rec, st);
+    if (on.length) {
+      const parts = {}; on.forEach((b) => { const k = b.manual ? 'Your box' : CLASS_LABELS[b.cls]; parts[k] = Math.max(parts[k] || 0, b.manual ? 1 : b.score); });
+      return Object.entries(parts).map(([k, v]) => k === 'Your box' ? k : `${k} ${pct(v)}`).join(' · ');
+    }
+    const top = rec.boxes.filter((b) => st.classes.includes(b.cls) && !b.manual).sort((a, b) => b.score - a.score)[0];
+    return top ? `Best guess: ${CLASS_LABELS[top.cls]} ${pct(top.score)}` : 'Nothing found';
+  }
+  const PILL = { covered: ['covered', 'Covered'], removed: ['removed', 'Removed'], original: ['original', 'Original kept'], clean: ['clean', 'Clean'], error: ['error', 'Error'] };
+
+  // ───────────────────────── Censor rendering ─────────────────────────
+  function padded(b, W, H) {
+    const px = Math.max(4, b.w * BOX_PAD), py = Math.max(4, b.h * BOX_PAD);
+    const x = Math.max(0, b.x - px), y = Math.max(0, b.y - py);
+    return { x, y, w: Math.min(W, b.x + b.w + px) - x, h: Math.min(H, b.y + b.h + py) - y };
+  }
+  // Draws page (src, which may be a scaled decode) into ctx at k output-px per page-px, then covers boxes.
+  function renderPage(ctx, src, W, H, k, boxes, mode) {
+    const [sw] = dims(src), ss = sw / W;
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(src, 0, 0, W * k, H * k);
+    for (const b0 of boxes) {
+      const b = padded(b0, W, H), dx = b.x * k, dy = b.y * k, dw = b.w * k, dh = b.h * k;
+      if (mode === 'mosaic') {
+        const cell = Math.max(6, Math.min(dw, dh) / 7);
+        const cw = Math.max(2, Math.ceil(dw / cell)), ch = Math.max(2, Math.ceil(dh / cell));
+        pixC.width = cw; pixC.height = ch;
+        pixCtx.drawImage(src, b.x * ss, b.y * ss, b.w * ss, b.h * ss, 0, 0, cw, ch);
+        ctx.imageSmoothingEnabled = false; ctx.drawImage(pixC, 0, 0, cw, ch, dx, dy, dw, dh); ctx.imageSmoothingEnabled = true;
+      } else {
+        ctx.fillStyle = mode === 'white' ? '#ffffff' : '#000000';
+        ctx.fillRect(dx, dy, dw, dh);
+        if (mode === 'white') { ctx.strokeStyle = '#111'; ctx.lineWidth = Math.max(1, 1.5 * k); ctx.strokeRect(dx, dy, dw, dh); }
+      }
     }
   }
-
-  // 16-zone censor. All zones are scored on the untouched page in a single batch, then censored.
-  async function censorPage(w, h, thresh, mode, crisp) {
-    const cells = gridCells(w, h), ctx = ensureBatch(cells.length);
-    cells.forEach((c, i) => drawSlot(ctx, i, pageC, c.px, c.py, c.pw, c.ph));
-    const scores = await scoreSlots(cells.length);
-    const hits = cells.filter((_, i) => scores[i] >= thresh * CELL_FACTOR);
-    // A flagged page with no confident zone gets a full-page censor rather than a guessed patch.
-    const boxes = hits.length ? hits : [{ px: 0, py: 0, pw: w, ph: h }];
-
-    outC.width = w; outC.height = h;
-    if (crisp && CANVAS_FILTER_OK) outCtx.filter = CRISP_FILTER;
-    outCtx.drawImage(pageC, 0, 0); outCtx.filter = 'none';
-    boxes.forEach((b) => applyCensor(outCtx, mode, b));
-
-    overlayC.width = w; overlayC.height = h;
-    overlayCtx.drawImage(outC, 0, 0);
-    overlayCtx.strokeStyle = '#ff1744'; overlayCtx.lineWidth = Math.max(3, Math.round(Math.min(w, h) / 250));
-    boxes.forEach((b) => overlayCtx.strokeRect(b.px, b.py, b.pw, b.ph));
-
-    const [censoredBlob, previewBlob] = await Promise.all([toJpeg(outC), toJpeg(overlayC, 0.8)]);
-    return { censoredBlob, previewBlob, hitCount: hits.length };
+  async function renderThumb(rec, st, bmp) {
+    const own = !bmp;
+    if (own) bmp = await decodeFit(rec.blob, rec.w, rec.h, THUMB_W * 1.5);
+    try {
+      const k = THUMB_W / rec.w, c = mk(THUMB_W, Math.max(1, Math.round(rec.h * k))), ctx = c.getContext('2d');
+      const s = statusOf(rec, st);
+      renderPage(ctx, bmp, rec.w, rec.h, k, s === 'covered' || s === 'removed' ? activeBoxes(rec, st) : [], st.mode === 'remove' ? 'black' : st.mode);
+      if (s === 'removed') { ctx.fillStyle = 'rgba(10,10,14,.62)'; ctx.fillRect(0, 0, c.width, c.height); }
+      const blob = await toJpeg(c, 0.8);
+      const old = thumbUrls.get(rec.id); if (old) URL.revokeObjectURL(old);
+      thumbUrls.set(rec.id, URL.createObjectURL(blob));
+      rec.thumbSig = renderSig(rec, st);
+    } finally { if (own) closeBmp(bmp); }
   }
 
-  async function crispFullRes(bmp) {
-    const [w, h] = dims(bmp);
-    fullC.width = w; fullC.height = h;
-    fullCtx.filter = CRISP_FILTER; fullCtx.drawImage(bmp, 0, 0); fullCtx.filter = 'none';
-    const b = await toJpeg(fullC);
-    fullC.width = 1; fullC.height = 1; // release the large backing store
-    return b;
+  // ───────────────────────── Hashing ─────────────────────────
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  async function hashBuffer(buf) {
+    if (subtle) { try { const d = new Uint8Array(await subtle.digest('SHA-256', buf)); let h = ''; for (const x of d) h += x.toString(16).padStart(2, '0'); return 'sha256:' + h; } catch (e) {} }
+    const u8 = new Uint8Array(buf); let h = 2166136261;
+    for (let i = 0; i < u8.length; i++) { h ^= u8[i]; h = Math.imul(h, 16777619); if ((i & 0xfffff) === 0) await maybeYield(); }
+    return `fnv:${u8.length}_${h >>> 0}`;
+  }
+  async function blobEquals(blob, buf) {
+    if (blob.size !== buf.byteLength) return false;
+    const a = new Uint8Array(await blob.arrayBuffer()), b = new Uint8Array(buf);
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
   }
 
-  // ───────────────────────── Live flagged inspector ─────────────────────────
-  const STATUS_LABEL = {
-    quarantined: ['🚫 Status: Quarantined (Excluded)', '#ffab00'],
-    censored: ['⬛ Status: Censored Included', '#00e676'],
-    restored_raw: ['⚠️ Status: UNVERIFIED ORIGINAL Included', '#ff5252']
-  };
-  function addLiveCensorCard(bIdx, rec, gen) {
-    const container = $('flaggedList');
-    if (!container.querySelector('.c-card')) container.textContent = '';
-    const card = document.createElement('div'); card.className = 'c-card';
-    const imgEl = document.createElement('img');
-    imgEl.loading = 'lazy'; imgEl.decoding = 'async'; imgEl.alt = rec.name;
-    imgEl.src = makeUrl(rec.previewBlob);
-    imgEl.addEventListener('click', () => card.classList.toggle('zoomed'));
-
-    const titleEl = document.createElement('div'); titleEl.style.fontWeight = 'bold'; titleEl.style.marginTop = '4px';
-    titleEl.textContent = `[${rec.scorePct}% | ${rec.hitCount ? rec.hitCount + ' zone(s)' : 'full-page'}] ${rec.name}`;
-    const stateEl = document.createElement('div'); stateEl.style.fontSize = '0.68rem';
-    const btns = {};
-    const refresh = () => {
-      const [t, c] = STATUS_LABEL[rec.status]; stateEl.textContent = t; stateEl.style.color = c;
-      Object.entries(btns).forEach(([k, b]) => { b.setAttribute('aria-pressed', String(k === rec.status)); b.style.outline = k === rec.status ? '2px solid #fff' : 'none'; });
-    };
-    const row = document.createElement('div'); row.className = 'c-actions';
-    let armedRaw = null;
-    [['quarantined', '🚫 Remove', '#b71c1c'], ['censored', '⬛ Keep Censored', '#1b5e20'], ['restored_raw', '⚠️ Raw Original', '#4a148c']].forEach(([status, label, bg]) => {
-      const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.style.background = bg;
-      b.addEventListener('click', () => {
-        if (gen !== S.gen || rec.status === status) return;
-        if (status === 'restored_raw') {
-          // In-page two-tap confirmation (browser confirm() dialogs are blocked in some embedded viewers).
-          if (armedRaw !== b) {
-            armedRaw = b; b.textContent = '⚠️ Tap again: include UNCENSORED';
-            setTimeout(() => { if (armedRaw === b) { armedRaw = null; b.textContent = label; } }, 4000);
-            return;
-          }
-          armedRaw = null; b.textContent = label;
-          log(`⚠️ Uncensored original restored for ${rec.name}: export will be marked UNVERIFIED.`);
-        }
-        rec.status = status; refresh();
-        const st = bundles[bIdx];
-        if (st && st.built) queueBuild(bIdx); // bundles not yet built pick up the change when they finish
-      });
-      btns[status] = b; row.appendChild(b);
+  // ───────────────────────── Pages (vault) ─────────────────────────
+  const thumbObserver = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+    entries.forEach((e) => { if (e.isIntersecting) { thumbObserver.unobserve(e.target); loadVaultThumb(e.target); } });
+  }, { root: $('vaultGrid'), rootMargin: '200px' }) : null;
+  async function loadVaultThumb(img) {
+    const item = vault.find((v) => v.id === img.dataset.id); if (!item) return;
+    try {
+      let url = vaultThumbUrls.get(item.id);
+      if (!url) {
+        const bmp = await decodeBlob(item.blob, { resizeWidth: 128, resizeQuality: 'medium' });
+        const [w, h] = dims(bmp), c = mk(128, Math.max(1, Math.round(h * 128 / w)));
+        c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); closeBmp(bmp);
+        url = URL.createObjectURL(await toJpeg(c, 0.7)); vaultThumbUrls.set(item.id, url);
+      }
+      img.onload = () => img.classList.add('ready'); img.src = url;
+    } catch (e) { img.alt = 'Unreadable'; }
+  }
+  const VAULT_SHOW = 120;
+  function renderVault() {
+    const total = vault.reduce((s, v) => s + v.size, 0);
+    $('vaultSummary').textContent = vault.length ? `${vault.length} page${vault.length === 1 ? '' : 's'} · ${fmtMB(total)} MB` : 'No pages yet';
+    $('clearVaultBtn').disabled = !vault.length || S.scanning || S.importing;
+    const grid = $('vaultGrid'); grid.textContent = '';
+    const frag = document.createDocumentFragment();
+    vault.slice(0, VAULT_SHOW).forEach((v, i) => {
+      const t = document.createElement('div'); t.className = 'vthumb'; t.title = v.name;
+      const img = document.createElement('img'); img.alt = v.name; img.dataset.id = v.id; img.decoding = 'async';
+      const num = document.createElement('span'); num.className = 'num'; num.textContent = String(i + 1);
+      const x = document.createElement('button'); x.type = 'button'; x.className = 'x'; x.textContent = '×'; x.setAttribute('aria-label', `Remove ${v.name}`);
+      x.addEventListener('click', (e) => { e.preventDefault(); if (S.scanning || S.importing) return; vault = vault.filter((y) => y.id !== v.id); const u = vaultThumbUrls.get(v.id); if (u) { URL.revokeObjectURL(u); vaultThumbUrls.delete(v.id); } renderVault(); });
+      t.append(img, num, x); frag.appendChild(t);
+      if (thumbObserver) thumbObserver.observe(img); else loadVaultThumb(img);
     });
-    refresh();
-    card.append(imgEl, titleEl, stateEl, row);
-    container.appendChild(card);
+    if (vault.length > VAULT_SHOW) { const m = document.createElement('div'); m.className = 'more-tile'; m.textContent = `+${vault.length - VAULT_SHOW} more`; frag.appendChild(m); }
+    grid.appendChild(frag);
+    updateStartBtn();
+  }
+  function updateStartBtn() {
+    const b = $('startBtn'), st = settings();
+    let label, ok = false;
+    if (!S.ready) label = S.engine === 'failed' ? 'Detector unavailable' : 'Loading detector…';
+    else if (S.importing) label = 'Adding pages…';
+    else if (S.scanning) label = 'Scanning…';
+    else if (!vault.length) label = 'Add pages to start';
+    else if (!st.classes.length) label = 'Pick at least one thing to detect';
+    else { label = `${S.scanned ? 'Scan again' : 'Scan'} ${vault.length} page${vault.length === 1 ? '' : 's'}`; ok = true; }
+    b.textContent = label; b.disabled = !ok;
   }
 
-  // ───────────────────────── Layout / export ─────────────────────────
+  async function importFiles(files) {
+    files = files.filter((f) => (f.type && f.type.startsWith('image/')) || IMG_EXT_RE.test(f.name));
+    if (!files.length) { toast('Those files are not images.'); return; }
+    if (S.importing || S.scanning) return;
+    S.importing = true; updateStartBtn(); $('dropZone').classList.add('disabled');
+    $('importBar').hidden = false; $('importFill').style.width = '0%';
+    const byHash = new Map(); vault.forEach((v) => { if (!byHash.has(v.hash)) byHash.set(v.hash, []); byHash.get(v.hash).push(v); });
+    let bytes = vault.reduce((s, v) => s + v.size, 0), add = 0, dup = 0, fail = 0;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        try {
+          if (!f.size) throw new Error('empty file');
+          if (bytes + f.size > MAX_VAULT_BYTES) { fail++; log(`Skipped ${f.name}: over the ${MAX_VAULT_BYTES / 1048576} MB limit.`); continue; }
+          const buf = await f.arrayBuffer(), hash = await hashBuffer(buf), matches = byHash.get(hash) || [];
+          let isDup = false;
+          if (matches.length) { if (hash.startsWith('sha256:')) isDup = true; else for (const m of matches) if (await blobEquals(m.blob, buf)) { isDup = true; break; } }
+          if (isDup) { dup++; log(`Skipped duplicate: ${f.name}`); continue; }
+          const item = { id: `p${++importSeq}`, name: f.name, size: buf.byteLength, hash, blob: new Blob([buf], { type: f.type || guessType(f.name) }) };
+          if (!byHash.has(hash)) byHash.set(hash, []); byHash.get(hash).push(item);
+          vault.push(item); bytes += item.size; add++;
+        } catch (e) { fail++; log(`Could not add ${f.name}: ${e.message}`); }
+        finally { $('importFill').style.width = `${Math.round(((i + 1) / files.length) * 100)}%`; await maybeYield(); }
+      }
+    } finally {
+      S.importing = false; $('dropZone').classList.remove('disabled');
+      vault.sort((a, b) => collator.compare(a.name, b.name));
+      renderVault();
+      setTimeout(() => { $('importBar').hidden = true; }, 400);
+      const parts = [`Added ${add} page${add === 1 ? '' : 's'}`]; if (dup) parts.push(`${dup} duplicate${dup === 1 ? '' : 's'} skipped`); if (fail) parts.push(`${fail} failed`);
+      toast(parts.join(' · ')); log(parts.join(' · '));
+    }
+  }
+  $('imgPicker').addEventListener('change', (e) => { const files = Array.from(e.target.files || []); e.target.value = ''; importFiles(files); });
+  const dz = $('dropZone');
+  ['dragenter', 'dragover'].forEach((t) => dz.addEventListener(t, (e) => { e.preventDefault(); dz.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach((t) => dz.addEventListener(t, (e) => { e.preventDefault(); dz.classList.remove('over'); }));
+  dz.addEventListener('drop', (e) => importFiles(Array.from((e.dataTransfer && e.dataTransfer.files) || [])));
+  $('clearVaultBtn').addEventListener('click', () => {
+    if (S.scanning || S.importing) return;
+    vault = []; vaultThumbUrls.forEach((u) => URL.revokeObjectURL(u)); vaultThumbUrls.clear();
+    resetResults(); renderVault(); toast('Cleared all pages');
+  });
+
+  // ───────────────────────── Scan ─────────────────────────
+  function resetResults() {
+    S.gen++; records = []; S.scanned = false; S.exportBuilt = false; S.exportStale = false;
+    thumbUrls.forEach((u) => URL.revokeObjectURL(u)); thumbUrls.clear();
+    $('reviewGrid').textContent = ''; $('downloadList').textContent = '';
+    $('reviewPanel').hidden = true; $('exportPanel').hidden = true; $('scanPanel').hidden = true;
+    $('copyManifestBtn').disabled = true;
+  }
+  async function waitPaused() { while (S.paused && !S.stop) await sleep(120); }
+
+  async function runScan() {
+    const items = vault.slice(), st0 = settings(), gen = S.gen, t0 = performance.now();
+    $('scanPanel').hidden = false; $('reviewPanel').hidden = false;
+    $('scanTitle').textContent = 'Scanning'; $('pauseBtn').hidden = false; $('stopBtn').hidden = false; $('pauseBtn').textContent = 'Pause';
+    setFilter('flagged', true);
+    let done = 0, flagged = 0;
+    const decodeSafe = (it) => decodeBlob(it.blob).then((b) => ({ b }), (e) => ({ e }));
+    let next = items.length ? decodeSafe(items[0]) : null;
+    try {
+      for (let i = 0; i < items.length; i++) {
+        await waitPaused(); if (S.stop || gen !== S.gen) break;
+        const item = items[i], res = await next;
+        next = i + 1 < items.length ? decodeSafe(items[i + 1]) : null;
+        const rec = { id: item.id, name: item.name, safeName: safeFile(item.name), blob: item.blob, w: 0, h: 0, boxes: [], decision: 'auto', error: null, outCache: new Map() };
+        $('scanName').textContent = item.name;
+        const bmp = res.b;
+        try {
+          if (res.e) throw res.e;
+          const [w, h] = dims(bmp); rec.w = w; rec.h = h;
+          if (!w || !h) throw new Error('Image has no size');
+          if (w * h > MAX_IMAGE_PIXELS) throw new Error(`Too large (${(w * h / 1e6).toFixed(0)} MP, limit 40 MP)`);
+          drawPreview(bmp, w, h);
+          rec.boxes = await detectPage(bmp, w, h, st0.deep);
+          await renderThumb(rec, settings(), bmp);
+        } catch (err) { rec.error = err.message || String(err); log(`Excluded ${item.name}: ${rec.error}`); }
+        finally { closeBmp(bmp); }
+        if (gen !== S.gen) break;
+        records.push(rec); done++;
+        const st = settings(); if (statusOf(rec, st) === 'covered' || statusOf(rec, st) === 'removed') flagged++;
+        if (rec.boxes.length) log(`${item.name}: ${rec.boxes.filter((b) => b.score >= st.thresh).length} detection(s) ≥ ${pct(st.thresh)} — ${describe(rec, st)}`);
+        const secs = (performance.now() - t0) / 1000, rate = done / Math.max(secs, 0.1), left = (items.length - done) / Math.max(rate, 1e-6);
+        $('progressFill').style.width = `${(done / items.length) * 100}%`;
+        $('statDone').textContent = `${done}/${items.length}`; $('statFlag').textContent = String(flagged);
+        $('statSpeed').textContent = rate >= 1 ? `${rate.toFixed(1)}/s` : `${(1 / rate).toFixed(1)}s/pg`;
+        $('statEta').textContent = left < 1 ? '<1s' : left < 90 ? `${Math.round(left)}s` : `${Math.round(left / 60)}m`;
+        appendCardIfVisible(rec); updateCounts();
+      }
+    } finally { if (next) next.then((r) => closeBmp(r.b)); }
+    if (gen !== S.gen) return;
+    S.scanned = true;
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    $('scanTitle').textContent = S.stop ? `Stopped after ${done} pages` : `Scan complete · ${done} pages in ${secs}s`;
+    $('scanName').textContent = flagged ? `${flagged} page${flagged === 1 ? '' : 's'} covered. Check them in Review below.` : 'Nothing explicit found. Check the Maybe tab if anything is listed there.';
+    $('pauseBtn').hidden = true; $('stopBtn').hidden = true;
+    $('exportPanel').hidden = false;
+    const st = settings(), counts = countAll(st);
+    setFilter(counts.flagged ? 'flagged' : counts.removed ? 'removed' : counts.maybe ? 'maybe' : 'all', true);
+    toast(S.stop ? `Stopped. ${done} pages scanned.` : `Done: ${flagged} of ${done} pages covered.`);
+    log(`Scan finished: ${done} pages, ${flagged} flagged, ${secs}s.`);
+  }
+  function drawPreview(bmp, w, h) {
+    const c = prevCtx.canvas, s = Math.min(c.width / w, c.height / h);
+    prevCtx.fillStyle = '#000'; prevCtx.fillRect(0, 0, c.width, c.height);
+    prevCtx.drawImage(bmp, (c.width - w * s) / 2, (c.height - h * s) / 2, w * s, h * s);
+  }
+
+  $('startBtn').addEventListener('click', async () => {
+    if (!S.ready || !vault.length || S.scanning || S.importing) return;
+    resetResults();
+    S.stop = false; S.paused = false; S.scanning = true;
+    $('deepScanCheck').disabled = true; renderVault();
+    try { await runScan(); }
+    catch (e) { log(`Scan failed: ${e.message}`); toast(`Scan failed: ${e.message}`, 5000); }
+    finally { S.scanning = false; $('deepScanCheck').disabled = false; renderVault(); }
+  });
+  $('pauseBtn').addEventListener('click', () => { S.paused = !S.paused; $('pauseBtn').textContent = S.paused ? 'Resume' : 'Pause'; $('scanTitle').textContent = S.paused ? 'Paused' : 'Scanning'; });
+  $('stopBtn').addEventListener('click', () => { S.stop = true; S.paused = false; toast('Stopping after this page…'); });
+
+  // ───────────────────────── Review grid ─────────────────────────
+  function countAll(st) {
+    const c = { flagged: 0, maybe: 0, removed: 0, all: records.length };
+    records.forEach((r) => { if (inFilter(r, st, 'flagged')) c.flagged++; if (inFilter(r, st, 'removed')) c.removed++; if (isMaybe(r, st)) c.maybe++; });
+    return c;
+  }
+  function updateCounts() {
+    const c = countAll(settings());
+    $('cntFlagged').textContent = c.flagged; $('cntMaybe').textContent = c.maybe; $('cntRemoved').textContent = c.removed; $('cntAll').textContent = c.all;
+    const empty = !$('reviewGrid').children.length;
+    $('reviewEmpty').hidden = !empty;
+    if (empty) $('reviewEmpty').textContent = { flagged: S.scanning ? 'Covered pages will appear here as they are found.' : 'No pages needed covering at this sensitivity.', maybe: 'No borderline pages.', removed: 'No pages are being removed.', all: 'No pages scanned yet.' }[S.filter];
+  }
+  function makeCard(rec, st) {
+    const s = statusOf(rec, st), card = document.createElement('button');
+    card.type = 'button'; card.className = 'rcard'; card.dataset.id = rec.id;
+    const box = document.createElement('div'); box.className = 'rimg';
+    const img = document.createElement('img'); img.alt = rec.name; img.decoding = 'async'; img.loading = 'lazy';
+    const u = thumbUrls.get(rec.id);
+    if (u) { img.src = u; box.appendChild(img); }
+    else { const n = document.createElement('span'); n.className = 'noimg'; n.textContent = rec.error ? 'Could not read this file' : 'Preparing…'; box.appendChild(n); }
+    const meta = document.createElement('div'); meta.className = 'rmeta';
+    const pill = document.createElement('span'); const [pc, pt] = isMaybe(rec, st) ? ['maybe', 'Maybe'] : PILL[s]; pill.className = `pill ${pc}`; pill.textContent = pt;
+    const name = document.createElement('span'); name.className = 'rname'; name.textContent = rec.name;
+    const why = document.createElement('span'); why.className = 'why'; why.textContent = describe(rec, st);
+    meta.append(pill, name, why); card.append(box, meta);
+    card.addEventListener('click', () => openViewer(rec.id));
+    return card;
+  }
+  function appendCardIfVisible(rec) {
+    const st = settings(); if (!inFilter(rec, st, S.filter)) return;
+    $('reviewGrid').appendChild(makeCard(rec, st));
+  }
+  function renderGrid() {
+    const st = settings(), grid = $('reviewGrid'), frag = document.createDocumentFragment();
+    records.filter((r) => inFilter(r, st, S.filter)).forEach((r) => frag.appendChild(makeCard(r, st)));
+    grid.textContent = ''; grid.appendChild(frag); updateCounts();
+  }
+  function setFilter(f, silent) {
+    S.filter = f;
+    document.querySelectorAll('.tab').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.filter === f)));
+    if (!silent || records.length) renderGrid(); else updateCounts();
+  }
+  document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => setFilter(t.dataset.filter)));
+
+  // Re-render thumbnails whose covered look changed (after a settings change or an edit).
+  let refreshRunning = false, refreshAgain = false;
+  async function refreshThumbs() {
+    if (refreshRunning) { refreshAgain = true; return; }
+    refreshRunning = true;
+    try {
+      do {
+        refreshAgain = false;
+        const st = settings(), gen = S.gen;
+        for (const r of records) {
+          if (gen !== S.gen) return;
+          if (!r.error && r.thumbSig !== renderSig(r, st)) {
+            await renderThumb(r, st);
+            const card = qs(`.rcard[data-id="${r.id}"] img`, $('reviewGrid')); if (card) card.src = thumbUrls.get(r.id);
+          }
+          await maybeYield();
+        }
+      } while (refreshAgain);
+    } finally { refreshRunning = false; }
+  }
+  function onSettingsChanged(heavy) {
+    updateStartBtn();
+    if (!records.length) return;
+    renderGrid(); markExportStale();
+    if (heavy) refreshThumbs();
+  }
+  $('threshSlider').addEventListener('input', (e) => { $('threshVal').textContent = `${e.target.value}%`; $('threshHint').textContent = threshHint(Number(e.target.value)); if (records.length) { updateCounts(); } });
+  $('threshSlider').addEventListener('change', () => onSettingsChanged(true));
+  [0, 1, 2].forEach((i) => $('cls' + i).addEventListener('change', () => onSettingsChanged(true)));
+  document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener('change', () => onSettingsChanged(true)));
+
+  // ───────────────────────── Viewer ─────────────────────────
+  const V = { open: false, list: [], idx: 0, rec: null, bmp: null, bmpFor: null, view: 'censored', undo: [], drag: null, k: 1, ox: 0, oy: 0, changed: false, armed: false, loadToken: 0 };
+  const vCanvas = $('vCanvas'), vCtx = vCanvas.getContext('2d');
+
+  function openViewer(id) {
+    const st = settings();
+    V.list = records.filter((r) => inFilter(r, st, S.filter) && !r.error).map((r) => r.id);
+    if (!V.list.includes(id)) V.list = [id];
+    V.idx = V.list.indexOf(id); V.open = true;
+    $('viewer').hidden = false; document.body.style.overflow = 'hidden';
+    loadViewerPage();
+  }
+  function closeViewer() {
+    commitViewerChanges();
+    V.open = false; $('viewer').hidden = true; document.body.style.overflow = '';
+    closeBmp(V.bmp); V.bmp = null; V.bmpFor = null;
+    renderGrid();
+  }
+  function commitViewerChanges() {
+    if (!V.changed || !V.rec) return;
+    V.changed = false; V.rec.thumbSig = null; markExportStale(); refreshThumbs();
+  }
+  async function loadViewerPage() {
+    commitViewerChanges();
+    const rec = records.find((r) => r.id === V.list[V.idx]); if (!rec) return closeViewer();
+    V.rec = rec; V.undo = []; V.armed = false; $('vUndo').disabled = true;
+    $('vTitle').textContent = rec.name;
+    $('vPrev').disabled = V.idx <= 0; $('vNext').disabled = V.idx >= V.list.length - 1;
+    syncDecision();
+    const token = ++V.loadToken;
+    if (V.bmpFor !== rec.id) {
+      $('vLoading').hidden = false;
+      const bmp = await decodeFit(rec.blob, rec.w, rec.h, VIEW_MAX).catch(() => null);
+      if (token !== V.loadToken || !V.open) { closeBmp(bmp); return; }
+      closeBmp(V.bmp); V.bmp = bmp; V.bmpFor = rec.id; $('vLoading').hidden = true;
+    }
+    drawViewer();
+  }
+  function syncDecision() {
+    const rec = V.rec, st = settings();
+    document.querySelectorAll('input[name="vdecide"]').forEach((r) => { r.checked = r.value === rec.decision; });
+    $('vOrigLabel').textContent = 'Keep original'; $('vOrigLabel').classList.remove('armed');
+    const s = statusOf(rec, st);
+    $('vSub').textContent = `${V.idx + 1} of ${V.list.length} · ${PILL[s][1]} · ${describe(rec, st)}`;
+  }
+  function drawViewer() {
+    const rec = V.rec, bmp = V.bmp; if (!rec || !bmp) return;
+    const stage = $('vStage'), dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const availW = stage.clientWidth - 16, availH = stage.clientHeight - 16;
+    const fit = Math.min(availW / rec.w, availH / rec.h);
+    const cssW = Math.max(1, Math.floor(rec.w * fit)), cssH = Math.max(1, Math.floor(rec.h * fit));
+    vCanvas.style.width = `${cssW}px`; vCanvas.style.height = `${cssH}px`;
+    vCanvas.width = Math.round(cssW * dpr); vCanvas.height = Math.round(cssH * dpr);
+    V.k = vCanvas.width / rec.w;
+    const st = settings(), on = activeBoxes(rec, st), decided = rec.decision;
+    const cover = V.view === 'censored' && decided !== 'original' && decided !== 'remove';
+    renderPage(vCtx, bmp, rec.w, rec.h, V.k, cover ? on : [], st.mode === 'remove' ? 'black' : st.mode);
+    if (decided === 'remove' || (V.view === 'censored' && statusOf(rec, st) === 'removed')) {
+      vCtx.fillStyle = 'rgba(8,8,12,.55)'; vCtx.fillRect(0, 0, vCanvas.width, vCanvas.height);
+      label(vCtx, 'This page will be removed', vCanvas.width / 2, vCanvas.height / 2, true);
+    }
+    // Box outlines: solid = will be covered, dashed = found but switched off.
+    const lw = Math.max(2, 2 * dpr), fs = Math.round(12 * dpr);
+    for (const b of visibleBoxes(rec, st)) {
+      const isOn = boxOn(b, st), p = padded(b, rec.w, rec.h);
+      vCtx.save();
+      vCtx.lineWidth = lw; vCtx.strokeStyle = isOn ? '#ffb84d' : 'rgba(235,232,226,.75)';
+      vCtx.setLineDash(isOn ? [] : [6 * dpr, 5 * dpr]);
+      vCtx.strokeRect(p.x * V.k, p.y * V.k, p.w * V.k, p.h * V.k);
+      vCtx.restore();
+      const txt = `${b.manual ? 'Your box' : CLASS_LABELS[b.cls]}${b.manual ? '' : ' ' + pct(b.score)}${isOn ? '' : ' · off'}`;
+      vCtx.font = `600 ${fs}px Inter, system-ui, sans-serif`;
+      const tw = vCtx.measureText(txt).width + 10 * dpr, th = fs + 8 * dpr;
+      let lx = p.x * V.k, ly = p.y * V.k - th; if (ly < 0) ly = p.y * V.k;
+      lx = Math.min(lx, vCanvas.width - tw);
+      vCtx.fillStyle = isOn ? '#ffb84d' : 'rgba(20,22,28,.85)'; vCtx.fillRect(lx, ly, tw, th);
+      vCtx.fillStyle = isOn ? '#1a1205' : '#ebe8e2'; vCtx.textBaseline = 'middle'; vCtx.fillText(txt, lx + 5 * dpr, ly + th / 2);
+    }
+    if (V.drag && V.drag.drawing) {
+      const d = V.drag, x = Math.min(d.x0, d.x1), y = Math.min(d.y0, d.y1);
+      vCtx.save(); vCtx.strokeStyle = '#6fa8ff'; vCtx.lineWidth = lw; vCtx.setLineDash([5 * dpr, 4 * dpr]);
+      vCtx.fillStyle = 'rgba(111,168,255,.15)';
+      vCtx.fillRect(x * V.k, y * V.k, Math.abs(d.x1 - d.x0) * V.k, Math.abs(d.y1 - d.y0) * V.k);
+      vCtx.strokeRect(x * V.k, y * V.k, Math.abs(d.x1 - d.x0) * V.k, Math.abs(d.y1 - d.y0) * V.k); vCtx.restore();
+    }
+  }
+  function label(ctx, text, x, y, center) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ctx.font = `700 ${Math.round(16 * dpr)}px "Space Grotesk", system-ui, sans-serif`; ctx.fillStyle = '#ebe8e2';
+    ctx.textAlign = center ? 'center' : 'left'; ctx.textBaseline = 'middle'; ctx.fillText(text, x, y); ctx.textAlign = 'left';
+  }
+  // Show everything that is on, plus switched-off finds that are at least half the sensitivity (worth a look).
+  function visibleBoxes(rec, st) {
+    return rec.boxes.filter((b) => boxOn(b, st) || b.manual || b.user === false || (st.classes.includes(b.cls) && b.score >= st.thresh * MAYBE_FACTOR));
+  }
+  function pagePoint(e) {
+    const r = vCanvas.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) / r.width) * V.rec.w, y: ((e.clientY - r.top) / r.height) * V.rec.h };
+  }
+  function pushUndo() { V.undo.push({ boxes: V.rec.boxes.map((b) => ({ ...b })), decision: V.rec.decision }); if (V.undo.length > 50) V.undo.shift(); $('vUndo').disabled = false; V.changed = true; }
+  vCanvas.addEventListener('pointerdown', (e) => {
+    if (!V.rec || !V.bmp) return;
+    vCanvas.setPointerCapture(e.pointerId);
+    const p = pagePoint(e); V.drag = { id: e.pointerId, x0: p.x, y0: p.y, x1: p.x, y1: p.y, sx: e.clientX, sy: e.clientY, drawing: false };
+  });
+  vCanvas.addEventListener('pointermove', (e) => {
+    const d = V.drag; if (!d || d.id !== e.pointerId) return;
+    if (!d.drawing && Math.hypot(e.clientX - d.sx, e.clientY - d.sy) > 8) d.drawing = true;
+    if (d.drawing) { const p = pagePoint(e); d.x1 = Math.max(0, Math.min(V.rec.w, p.x)); d.y1 = Math.max(0, Math.min(V.rec.h, p.y)); drawViewer(); }
+  });
+  function endDrag(e, cancelled) {
+    const d = V.drag; if (!d || d.id !== e.pointerId) return; V.drag = null;
+    if (cancelled) { drawViewer(); return; }
+    const rec = V.rec, st = settings();
+    if (d.drawing) {
+      const w = Math.abs(d.x1 - d.x0), h = Math.abs(d.y1 - d.y0);
+      if (w * V.k > 10 && h * V.k > 10) {
+        pushUndo();
+        rec.boxes.push({ id: ++boxSeq, cls: -1, score: 1, x: Math.min(d.x0, d.x1), y: Math.min(d.y0, d.y1), w, h, manual: true, user: true });
+        if (rec.decision !== 'auto') rec.decision = 'auto';
+        toast('Box added');
+      }
+    } else {
+      // Tap: toggle the smallest box under the finger.
+      const hits = visibleBoxes(rec, st).filter((b) => { const p = padded(b, rec.w, rec.h); return d.x0 >= p.x && d.x0 <= p.x + p.w && d.y0 >= p.y && d.y0 <= p.y + p.h; })
+        .sort((a, b) => a.w * a.h - b.w * b.h);
+      if (hits.length) {
+        pushUndo();
+        const b = hits[0], nowOn = !boxOn(b, st);
+        if (b.manual && !nowOn) rec.boxes = rec.boxes.filter((x) => x !== b); else b.user = nowOn;
+        toast(b.manual && !nowOn ? 'Box deleted' : nowOn ? 'Box switched on' : 'Box switched off', 1400);
+      }
+    }
+    syncDecision(); drawViewer();
+  }
+  vCanvas.addEventListener('pointerup', (e) => endDrag(e, false));
+  vCanvas.addEventListener('pointercancel', (e) => endDrag(e, true));
+  $('vUndo').addEventListener('click', () => {
+    const s = V.undo.pop(); if (!s) return;
+    V.rec.boxes = s.boxes; V.rec.decision = s.decision; V.changed = true;
+    $('vUndo').disabled = !V.undo.length; syncDecision(); drawViewer();
+  });
+  document.querySelectorAll('input[name="vview"]').forEach((r) => r.addEventListener('change', () => { V.view = r.value; drawViewer(); }));
+  document.querySelectorAll('input[name="vdecide"]').forEach((r) => {
+    r.addEventListener('click', (e) => {
+      if (r.value === 'original' && V.rec.decision !== 'original' && !V.armed) {
+        // Two-tap confirm: keeping the uncensored original is a deliberate choice.
+        e.preventDefault(); V.armed = true;
+        $('vOrigLabel').textContent = 'Tap again to keep uncovered'; $('vOrigLabel').classList.add('armed');
+        setTimeout(() => { if (V.armed) { V.armed = false; syncDecision(); } }, 3500);
+      }
+    });
+    r.addEventListener('change', () => {
+      if (!r.checked) return;
+      pushUndo(); V.armed = false; V.rec.decision = r.value;
+      toast({ auto: 'Page will be covered', remove: 'Page will be removed from the export', original: 'Original kept: this page will NOT be covered' }[r.value], 2000);
+      syncDecision(); drawViewer();
+    });
+  });
+  const go = (d) => { const n = V.idx + d; if (n < 0 || n >= V.list.length) return; V.idx = n; loadViewerPage(); };
+  $('vPrev').addEventListener('click', () => go(-1));
+  $('vNext').addEventListener('click', () => go(1));
+  $('vClose').addEventListener('click', closeViewer);
+  document.addEventListener('keydown', (e) => {
+    if (!V.open) return;
+    if (e.key === 'Escape') closeViewer();
+    else if (e.key === 'ArrowLeft') go(-1);
+    else if (e.key === 'ArrowRight') go(1);
+    else if (e.key.toLowerCase() === 'o') { V.view = V.view === 'censored' ? 'original' : 'censored'; qs(`input[name="vview"][value="${V.view}"]`).checked = true; drawViewer(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); $('vUndo').click(); }
+  });
+  if ('ResizeObserver' in window) new ResizeObserver(() => { if (V.open) drawViewer(); }).observe($('vStage'));
+  else window.addEventListener('resize', () => { if (V.open) drawViewer(); });
+
+  // ───────────────────────── Export ─────────────────────────
+  function markExportStale() {
+    if (!S.exportBuilt) return;
+    S.exportStale = true;
+    document.querySelectorAll('#downloadList .btn.dl').forEach((b) => b.classList.add('stale'));
+    if (!$('staleNote')) { const n = document.createElement('div'); n.id = 'staleNote'; n.className = 'dl-note'; n.textContent = 'You changed things since this export was built. Build again to include them.'; $('downloadList').prepend(n); }
+    $('buildBtn').textContent = 'Update export';
+  }
   function stampLabel(ctx, x, y, text, scale) {
     const pad = Math.round(6 * scale), fs = Math.round(15 * scale);
-    ctx.font = `bold ${fs}px sans-serif`;
+    ctx.font = `700 ${fs}px Inter, system-ui, sans-serif`;
     const tw = Math.ceil(ctx.measureText(text).width);
-    ctx.fillStyle = '#00e676'; ctx.fillRect(x, y, tw + pad * 2, fs + pad * 2);
-    ctx.fillStyle = '#000'; ctx.textBaseline = 'middle'; ctx.fillText(text, x + pad, y + pad + fs / 2 + 1);
-    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(255,255,255,.92)'; ctx.fillRect(x, y, tw + pad * 2, fs + pad * 2);
+    ctx.fillStyle = '#111'; ctx.textBaseline = 'middle'; ctx.fillText(text, x + pad, y + pad + fs / 2 + 1); ctx.textBaseline = 'alphabetic';
   }
-  async function stampSingle(blob, name, num) {
-    const bmp = await decodeBlob(blob, name);
-    try {
-      const [w, h] = dims(bmp);
-      stampC.width = w; stampC.height = h; stampCtx.drawImage(bmp, 0, 0);
-      const sc = Math.max(1, Math.min(w, h) / 700);
-      stampLabel(stampCtx, Math.round(8 * sc), Math.round(8 * sc), `PAGE #${num}`, sc);
-      return await toJpeg(stampC);
-    } finally { closeBmp(bmp); stampC.width = 1; stampC.height = 1; }
-  }
-
-  // Returns [{ name, blob }]. Re-uses cached renders when a page's status/number is unchanged.
-  async function buildLayout(pages, st) {
-    const fresh = new Map(), out = [], used = new Set(), cache = st.cache || new Map();
-    if (st.layout === 'single') {
-      for (let i = 0; i < pages.length; i++) {
-        const p = pages[i], num = i + 1;
-        let blob = p.activeBlob;
-        if (st.stamp) {
-          const key = `${p.uid}|${p.status}|${num}`;
-          blob = cache.get(key) || await stampSingle(p.activeBlob, p.name, num);
-          fresh.set(key, blob);
-        }
-        const stem = splitName(p.safeName)[0];
-        out.push({ name: uniqueName(`Page_${String(num).padStart(4, '0')}_${stem}${extFor(blob, p.safeName)}`, used), blob });
-        await maybeYield();
-      }
-    } else {
-      const cols = st.layout === 'grid9' ? 3 : st.layout === 'grid4' ? 2 : 1;
-      const rows = st.layout === 'grid9' ? 3 : st.layout === 'grid4' ? 2 : 3;
-      const per = cols * rows, cellW = 700, cellH = 990, count = Math.ceil(pages.length / per);
-      for (let s = 0; s < count; s++) {
-        const chunk = pages.slice(s * per, (s + 1) * per);
-        const key = `${st.layout}|${st.stamp}|${s}|` + chunk.map((p) => `${p.uid}:${p.status}`).join(',');
-        let blob = cache.get(key);
-        if (!blob) {
-          stitchC.width = cols * cellW; stitchC.height = (st.layout === 'strip3' ? chunk.length : rows) * cellH;
-          stitchCtx.fillStyle = '#0b0b12'; stitchCtx.fillRect(0, 0, stitchC.width, stitchC.height);
-          stitchCtx.imageSmoothingQuality = 'high';
-          for (let k = 0; k < chunk.length; k++) {
-            const p = chunk[k], bmp = await decodeBlob(p.activeBlob, p.name);
-            try {
-              const [bw, bh] = dims(bmp), dx = (k % cols) * cellW, dy = Math.floor(k / cols) * cellH;
-              drawContain(stitchCtx, bmp, bw, bh, dx + 4, dy + 4, cellW - 8, cellH - 8, '#000');
-              if (st.stamp) stampLabel(stitchCtx, dx + 8, dy + 8, `PAGE #${s * per + k + 1}`, 1);
-            } finally { closeBmp(bmp); }
-            await maybeYield();
-          }
-          blob = await toJpeg(stitchC);
-        }
-        fresh.set(key, blob);
-        out.push({ name: uniqueName(`Sheet_${String(s + 1).padStart(3, '0')}.jpg`, used), blob });
-      }
+  // Full-resolution output for one page (cached per look + page number).
+  async function renderOutput(rec, st, stamp, num) {
+    const s = statusOf(rec, st), key = `${renderSig(rec, st)}|${stamp ? num : 0}`;
+    if (rec.outCache.has(key)) return rec.outCache.get(key);
+    let blob;
+    if (s !== 'covered' && !stamp) blob = rec.blob;
+    else {
+      const bmp = await decodeBlob(rec.blob);
+      try {
+        workC.width = rec.w; workC.height = rec.h;
+        renderPage(workCtx, bmp, rec.w, rec.h, 1, s === 'covered' ? activeBoxes(rec, st) : [], st.mode);
+        if (stamp) { const sc = Math.max(1, Math.min(rec.w, rec.h) / 700); stampLabel(workCtx, Math.round(10 * sc), Math.round(10 * sc), String(num), sc); }
+        blob = await toJpeg(workC);
+      } finally { closeBmp(bmp); workC.width = 1; workC.height = 1; }
     }
-    st.cache = fresh;
+    rec.outCache.clear(); rec.outCache.set(key, blob);
+    return blob;
+  }
+  async function layoutSheets(pages, layout, stamp, firstNum, onStep) {
+    const out = [], used = new Set();
+    if (layout === 'single') {
+      for (let i = 0; i < pages.length; i++) {
+        const { rec, blob } = pages[i], ext = MIME_EXT[blob.type] || splitName(rec.safeName)[1] || '.jpg';
+        out.push({ name: uniqueName(`${String(firstNum + i).padStart(4, '0')}_${splitName(rec.safeName)[0]}${ext}`, used), blob }); onStep();
+      }
+      return out;
+    }
+    const cols = layout === 'grid9' ? 3 : layout === 'grid4' ? 2 : 1, rows = layout === 'grid9' ? 3 : layout === 'grid4' ? 2 : 3;
+    const per = cols * rows, cw = 700, ch = 990;
+    for (let s = 0; s * per < pages.length; s++) {
+      const chunk = pages.slice(s * per, (s + 1) * per);
+      stitchC.width = cols * cw; stitchC.height = (layout === 'strip3' ? chunk.length : rows) * ch;
+      stitchCtx.fillStyle = '#111'; stitchCtx.fillRect(0, 0, stitchC.width, stitchC.height); stitchCtx.imageSmoothingQuality = 'high';
+      for (let k = 0; k < chunk.length; k++) {
+        const bmp = await decodeBlob(chunk[k].blob);
+        try {
+          const [bw, bh] = dims(bmp), dx = (k % cols) * cw, dy = Math.floor(k / cols) * ch, sc = Math.min((cw - 8) / bw, (ch - 8) / bh);
+          stitchCtx.drawImage(bmp, dx + 4 + ((cw - 8) - bw * sc) / 2, dy + 4 + ((ch - 8) - bh * sc) / 2, bw * sc, bh * sc);
+          if (stamp) stampLabel(stitchCtx, dx + 8, dy + 8, String(firstNum + s * per + k), 1);
+        } finally { closeBmp(bmp); }
+        onStep(); await maybeYield();
+      }
+      out.push({ name: uniqueName(`Sheet_${String(s + 1).padStart(3, '0')}.jpg`, used), blob: await toJpeg(stitchC) });
+    }
     return out;
   }
-
-  // Streaming ZIP (stored, since JPEG/PNG are already compressed): low peak memory, UI stays responsive.
-  async function zipEntries(entries, mime) {
-    const chunks = []; let ok, fail;
-    const finished = new Promise((r, j) => { ok = r; fail = j; });
+  async function zipEntries(entries) {
+    const chunks = []; let ok, fail; const fin = new Promise((r, j) => { ok = r; fail = j; });
     const zip = new fflate.Zip((err, dat, final) => { if (err) { fail(err); return; } chunks.push(dat); if (final) ok(); });
     const mtime = new Date();
     for (const e of entries) {
       const bytes = e.bytes || new Uint8Array(await e.blob.arrayBuffer());
-      const f = new fflate.ZipPassThrough(e.name); f.mtime = mtime;
-      zip.add(f); f.push(bytes, true);
+      const f = new fflate.ZipPassThrough(e.name); f.mtime = mtime; zip.add(f); f.push(bytes, true);
       await maybeYield();
     }
-    zip.end();
-    await finished;
-    return new Blob(chunks, { type: mime });
+    zip.end(); await fin;
+    return new Blob(chunks, { type: 'application/zip' });
   }
-
-  function comicInfoXml(st, pageCount) {
-    return `<?xml version="1.0" encoding="utf-8"?>\n<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">\n` +
-      `  <Title>${xmlEsc(st.title)}</Title>\n  <PageCount>${pageCount}</PageCount>\n` +
-      `  <Notes>${xmlEsc(`Processed by Manga Sanitizer ${VERSION}. Automated scan — human review required.`)}</Notes>\n</ComicInfo>\n`;
+  function reportText(st, title, ext) {
+    const lines = [
+      `MANGA SANITIZER REPORT — ${title}.${ext}`,
+      `Made with Manga Sanitizer ${VERSION} on ${new Date().toISOString()}`,
+      `Detector: deepghs anime_censor_detection v1.0_n (${S.engine}) · sensitivity ${pct(st.thresh)} · deep scan ${$('deepScanCheck').checked ? 'on' : 'off'}`,
+      `Detecting: ${st.classes.map((i) => CLASS_LABELS[i]).join(', ') || 'nothing'} · cover style: ${st.mode}`,
+      'Automatic detection can miss things. Review before sharing.', ''
+    ];
+    const groups = { covered: [], original: [], removed: [], clean: [], error: [] };
+    records.forEach((r) => groups[statusOf(r, st)].push(r));
+    const line = (r) => `  ${r.name} — ${describe(r, st)}`;
+    lines.push(`Covered (${groups.covered.length}):`, ...groups.covered.map(line));
+    lines.push(`Kept uncovered by choice (${groups.original.length}):`, ...groups.original.map(line));
+    lines.push(`Removed (${groups.removed.length}):`, ...groups.removed.map(line));
+    lines.push(`Clean (${groups.clean.length})`);
+    lines.push(`Could not read (${groups.error.length}):`, ...groups.error.map((r) => `  ${r.name} — ${r.error}`));
+    return lines.join('\n');
   }
-
-  let buildChain = Promise.resolve();
-  const pendingBuilds = new Set();
-  function queueBuild(bIdx) {
-    if (pendingBuilds.has(bIdx)) return buildChain;
-    pendingBuilds.add(bIdx);
-    const gen = S.gen;
-    buildChain = buildChain.then(async () => {
-      pendingBuilds.delete(bIdx);
-      if (gen !== S.gen) return;
-      try { await buildBundle(bIdx, gen); }
-      catch (err) { log(`❌ Could not build export ${bIdx + 1}: ${err.message}`); const st = bundles[bIdx]; if (st) st.btnEl.textContent = `❌ Export failed: ${err.message}`; }
-    });
-    return buildChain;
-  }
-  const runExclusive = (fn) => (buildChain = buildChain.then(fn, fn));
-
-  function updateTotals() {
-    const total = Object.values(bundles).reduce((s, b) => s + (b.sheetCount || 0), 0);
-    $('statSaved').textContent = String(total); $('sheetCount').textContent = String(total);
-    latestManifest = Object.values(bundles).filter((b) => b.manifest).map((b) => b.manifest).join('\n\n') || 'Run a scan first.';
-  }
-
-  function renderBundleGallery(st, sheets) {
-    st.urls.forEach(revokeUrl); st.urls = [];
-    const gallery = $('galleryContainer');
-    if (!st.galleryEl) {
-      if (!gallery.querySelector('.c-card')) gallery.textContent = '';
-      st.galleryEl = document.createElement('div'); st.galleryEl.style.display = 'contents';
-      gallery.appendChild(st.galleryEl);
-    }
-    const frag = document.createDocumentFragment();
-    sheets.forEach(({ name, blob }) => {
-      const u = makeUrl(blob); st.urls.push(u);
-      const card = document.createElement('div'); card.className = 'c-card';
-      const img = document.createElement('img'); img.loading = 'lazy'; img.decoding = 'async'; img.src = u; img.alt = name;
-      img.addEventListener('click', () => card.classList.toggle('zoomed'));
-      const lbl = document.createElement('div'); lbl.textContent = `${st.title}: ${name}`; lbl.style.margin = '4px 0';
-      const a = document.createElement('a'); a.href = u; a.download = name; a.className = 'dl-btn'; a.textContent = '⬇️ Save Image'; a.style.padding = '5px';
-      wireSave(a, () => blob, () => name);
-      card.append(img, lbl, a); frag.appendChild(card);
-    });
-    st.galleryEl.textContent = ''; st.galleryEl.appendChild(frag);
-  }
-
-  async function buildBundle(bIdx, gen) {
-    const st = bundles[bIdx]; if (!st) return;
-    const stale = () => gen !== S.gen || bundles[bIdx] !== st;
-    st.btnEl.removeAttribute('href'); st.btnEl.setAttribute('aria-disabled', 'true'); st.btnEl.textContent = `⏳ Building ${st.title}.${st.ext}…`;
-
-    const included = [], removed = [], censored = [], raw = [], errors = [];
-    st.records.forEach((r) => {
-      const tag = `${r.name} (${r.scorePct}%)`;
-      if (r.status === 'clean') included.push({ ...r, activeBlob: r.cleanBlob });
-      else if (r.status === 'censored') { included.push({ ...r, activeBlob: r.censoredBlob }); censored.push(tag); }
-      else if (r.status === 'restored_raw') { included.push({ ...r, activeBlob: r.rawBlob }); raw.push(tag); }
-      else if (r.status === 'error') errors.push(`${r.name} (${r.reason})`);
-      else removed.push(tag);
-    });
-
-    const sheets = await buildLayout(included, st);
-    if (stale()) return;
-    const header = raw.length ? '⚠️ WARNING: CONTAINS RESTORED UNVERIFIED ORIGINAL PAGES' : 'EXPERIMENTAL AUTOMATED SCAN — HUMAN REVIEW REQUIRED';
-    st.manifest = [
-      `EXPORT MANIFEST: ${st.title}.${st.ext} [${header}]`,
-      `Generated: ${new Date().toISOString()} by Manga Sanitizer ${VERSION}`,
-      `Detector: ${st.detector}`,
-      `Settings: threshold ${Math.round(st.thresh * 100)}% | zone threshold ${Math.round(st.thresh * CELL_FACTOR * 100)}% | default action ${st.mode} | multi-window ${st.multi ? 'on' : 'off'} | layout ${st.layout}`,
-      `Included Pages: ${included.length} (Page #1 to Page #${included.length}) across ${sheets.length} image file(s)`,
-      `Quarantined/Removed (${removed.length}): ${removed.join(', ') || 'None'}`,
-      `Censored Included (${censored.length}): ${censored.join(', ') || 'None'}`,
-      `Unverified Originals Restored (${raw.length}): ${raw.join(', ') || 'None'}`,
-      `Excluded — Processing Errors (${errors.length}): ${errors.join(', ') || 'None'}`
-    ].join('\n');
-
-    const entries = sheets.slice();
-    if (st.ext === 'cbz') entries.push({ name: 'ComicInfo.xml', bytes: new TextEncoder().encode(comicInfoXml(st, sheets.length)) });
-    entries.push({ name: '_REVIEW_MANIFEST.txt', bytes: new TextEncoder().encode(st.manifest) });
-    const zipBlob = await zipEntries(entries, st.ext === 'cbz' ? 'application/vnd.comicbook+zip' : 'application/zip');
-    if (stale()) return;
-
-    st.zipBlob = zipBlob;
-    revokeUrl(st.zipUrl); st.zipUrl = makeUrl(zipBlob);
-    st.btnEl.href = st.zipUrl; st.btnEl.download = `${st.title}.${st.ext}`; st.btnEl.removeAttribute('aria-disabled');
-    st.btnEl.textContent = `⬇️ Download ${st.title}.${st.ext} (${fmtMB(zipBlob.size)} MB | ${included.length} pgs${raw.length ? ' | ⚠️ UNVERIFIED' : ''})` +
-      (inClaudeViewer() && st.ext === 'cbz' ? ' — saves as .zip, rename to .cbz if needed' : '');
-    if (st.shareEl) st.shareEl.style.display = 'block';
-    st.sheetCount = sheets.length;
-    renderBundleGallery(st, sheets);
-    st.built = true;
-    updateTotals();
-  }
-
-  function createBundle(bIdx, records, cfg, partial) {
-    const title = (cfg.bCount === 1 ? cfg.baseTitle : `${cfg.baseTitle}_Bundle_${bIdx + 1}`) + (partial ? '_PARTIAL' : '');
-    const btnEl = document.createElement('a'); btnEl.className = 'dl-btn';
-    $('downloadContainer').appendChild(btnEl);
-    wireSave(btnEl, () => bundles[bIdx] && bundles[bIdx].zipBlob, () => `${title}.${cfg.ext}`);
-    const st = { idx: bIdx, title, ext: cfg.ext, layout: cfg.layout, stamp: cfg.stamp, thresh: cfg.thresh, mode: cfg.mode, multi: cfg.multi,
-      detector: cfg.detector, records, built: false, cache: new Map(), urls: [], zipUrl: null, zipBlob: null, btnEl, shareEl: null, galleryEl: null, sheetCount: 0, manifest: '' };
-    if (!inClaudeViewer() && navigator.canShare && navigator.share) {
-      try {
-        if (navigator.canShare({ files: [new File([''], 'probe.zip', { type: 'application/zip' })] })) {
-          const sh = document.createElement('button'); sh.type = 'button'; sh.className = 'share-btn'; sh.style.display = 'none';
-          sh.textContent = `📤 Share ${title}.${cfg.ext}`;
-          sh.addEventListener('click', async () => {
-            if (!st.zipBlob) return;
-            try { await navigator.share({ files: [new File([st.zipBlob], `${st.title}.${st.ext}`, { type: st.zipBlob.type })], title: st.title }); }
-            catch (e) { if (e.name !== 'AbortError') log(`⚠️ Share failed: ${e.message}`); }
-          });
-          st.shareEl = sh; $('downloadContainer').appendChild(sh);
-        }
-      } catch (e) { /* sharing unsupported */ }
-    }
-    bundles[bIdx] = st;
-    return st;
-  }
-
-  // ───────────────────────── Scan ─────────────────────────
-  async function waitPaused() { while (S.paused && !S.stop) await sleep(150); }
-
-  async function runScan() {
-    const items = vault.slice();
-    const cfg = {
-      mode: $('modeSelect').value, ext: $('formatSelect').value, layout: $('layoutSelect').value,
-      thresh: parseInt($('threshSlider').value, 10) / 100, bSize: parseInt($('bundleSelect').value, 10),
-      multi: $('regionScanCheck').checked, crisp: $('crispTextCheck').checked, stamp: $('stampPageCheck').checked,
-      baseTitle: safeFile(($('exportTitleInput').value || 'Sanitized_Manga').trim()).replace(/\./g, '_') || 'Sanitized_Manga',
-      detector: S.neural ? `NSFWJS MobileNetV2 neural classifier (tfjs ${tf.getBackend()} backend)` : 'EXPERIMENTAL COLOR HEURISTIC (not reliable content detection)'
-    };
-    cfg.bCount = Math.ceil(items.length / cfg.bSize);
-    if (cfg.crisp && !CANVAS_FILTER_OK) log('⚠️ This browser does not support canvas filters — Contrast Boost will have no effect.');
-    const crisp = cfg.crisp && CANVAS_FILTER_OK;
-    const gen = S.gen, t0 = performance.now();
-    let clean = 0, flag = 0, done = 0, curB = -1, recs = null;
-
-    const decodeSafe = (it) => decodeBlob(it.blob, it.name).then((b) => ({ b }), (e) => ({ e }));
-    let next = items.length ? decodeSafe(items[0]) : null;   // decode of page i+1 overlaps inference on page i
-
+  let latestReport = '';
+  $('buildBtn').addEventListener('click', async () => {
+    if (S.building || S.scanning || !records.length) return;
+    S.building = true; $('buildBtn').disabled = true; $('buildBar').hidden = false; $('buildFill').style.width = '0%';
+    const st = settings(), stamp = $('stampPageCheck').checked, layout = $('layoutSelect').value, ext = $('formatSelect').value;
+    const title = safeFile(($('exportTitleInput').value || 'Sanitized_Manga').trim()).replace(/\./g, '_') || 'Sanitized_Manga';
+    const included = records.filter((r) => ['covered', 'clean', 'original'].includes(statusOf(r, st)));
+    const per = Number($('bundleSelect').value) || Math.max(1, included.length);
+    if (!included.length) { toast('Every page is removed — nothing to export.'); S.building = false; $('buildBtn').disabled = false; $('buildBar').hidden = true; return; }
+    const total = included.length * 2; let step = 0;
+    const tick = () => { step++; $('buildFill').style.width = `${(step / total) * 100}%`; };
     try {
-      for (let i = 0; i < items.length; i++) {
-        await waitPaused(); if (S.stop) break;
-        const bIdx = Math.floor(i / cfg.bSize);
-        if (bIdx !== curB) { curB = bIdx; recs = []; }
-        const item = items[i];
-        const res = await next; next = i + 1 < items.length ? decodeSafe(items[i + 1]) : null;
-        const bmp = res.b;
-        try {
-          if (res.e) throw res.e;
-          const [ow, oh] = dims(bmp);
-          if (!ow || !oh) throw new Error('Image has zero dimensions');
-          if (ow * oh > MAX_IMAGE_PIXELS) throw new Error(`Image is ${(ow * oh / 1e6).toFixed(1)} MP, over the 25-megapixel safety limit`);
-          const { w, h } = preparePage(bmp);
-          const sc = await evalPage(w, h, cfg.multi), sp = Math.round(sc * 100);
-          const safeName = safeFile(item.name);
-          if (sc < cfg.thresh) {
-            const cleanBlob = crisp ? await crispFullRes(bmp) : item.blob;
-            recs.push({ uid: item.id, name: item.name, safeName, scorePct: sp, status: 'clean', cleanBlob });
-            clean++; $('statClean').textContent = String(clean);
-          } else {
-            flag++; $('statFlag').textContent = String(flag); $('flaggedCount').textContent = String(flag);
-            const { censoredBlob, previewBlob, hitCount } = await censorPage(w, h, cfg.thresh, cfg.mode, crisp);
-            const rec = { uid: item.id, name: item.name, safeName, scorePct: sp, hitCount, status: cfg.mode === 'quarantine' ? 'quarantined' : 'censored', rawBlob: item.blob, censoredBlob, previewBlob };
-            recs.push(rec); addLiveCensorCard(bIdx, rec, gen);
-            log(`👁️ Flagged [${sp}% | ${hitCount ? hitCount + ' zone(s)' : 'full-page'}]: ${item.name} → ${rec.status}`);
-          }
-        } catch (err) {
-          recs.push({ uid: item.id, name: item.name, safeName: safeFile(item.name), scorePct: 0, status: 'error', reason: err.message });
-          log(`❌ Excluded ${item.name}: ${err.message}`);
-        } finally { closeBmp(bmp); }
-
-        done++;
-        const secs = Math.max(0.1, (performance.now() - t0) / 1000), rate = done / secs, eta = (items.length - done) / Math.max(rate, 1e-6);
-        $('progressFill').style.width = ((done / items.length) * 100).toFixed(1) + '%';
-        $('statSpeed').textContent = `${rate.toFixed(1)}/s`;
-        setPhase(`🔍 Scanned ${done}/${items.length}: ${item.name}`, `Clean: ${clean} | Flagged: ${flag} | ETA ${eta < 1 ? '<1' : Math.round(eta)}s`);
-
-        if ((i + 1) % cfg.bSize === 0 || i + 1 === items.length) {
-          createBundle(bIdx, recs, cfg, false); recs = null;
-          await queueBuild(bIdx);
-        }
-        await maybeYield();
+      const pages = [];
+      for (let i = 0; i < included.length; i++) { pages.push({ rec: included[i], blob: await renderOutput(included[i], st, stamp && layout === 'single', i + 1) }); tick(); await maybeYield(); }
+      latestReport = reportText(st, title, ext);
+      const packs = Math.ceil(pages.length / per), list = $('downloadList');
+      list.textContent = '';
+      for (let p = 0; p < packs; p++) {
+        const chunk = pages.slice(p * per, (p + 1) * per), name = packs === 1 ? title : `${title}_Part${p + 1}`;
+        const sheets = await layoutSheets(chunk, layout, stamp, p * per + 1, tick);
+        const entries = sheets.slice();
+        if (ext === 'cbz') entries.push({ name: 'ComicInfo.xml', bytes: new TextEncoder().encode(`<?xml version="1.0" encoding="utf-8"?>\n<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">\n  <Title>${xmlEsc(name)}</Title>\n  <PageCount>${sheets.length}</PageCount>\n  <Notes>${xmlEsc('Processed by Manga Sanitizer ' + VERSION + '. Automated detection, reviewed by the owner.')}</Notes>\n</ComicInfo>\n`) });
+        entries.push({ name: '_REPORT.txt', bytes: new TextEncoder().encode(latestReport) });
+        const zip = await zipEntries(entries), fname = `${name}.${ext}`;
+        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn dl';
+        const left = document.createElement('span'); left.textContent = `Download ${fname}`;
+        const right = document.createElement('span'); right.className = 'meta'; right.textContent = `${chunk.length} pages · ${fmtMB(zip.size)} MB`;
+        btn.append(left, right); btn.addEventListener('click', () => saveFile(zip, fname));
+        list.appendChild(btn);
       }
-      if (S.stop && recs && recs.length) { createBundle(curB, recs, cfg, true); await queueBuild(curB); }
-      const msg = S.stop ? '⏹️ Stopped Early (Partial Export)' : '✅ Scan Complete — Review Censored Images Below!';
-      setPhase(msg, `Clean: ${clean} | Flagged: ${flag} | ${((performance.now() - t0) / 1000).toFixed(1)}s total`);
-      log(`${msg} Clean ${clean}, flagged ${flag}, ${done} processed in ${((performance.now() - t0) / 1000).toFixed(1)}s.`);
-    } finally {
-      if (next) next.then((r) => closeBmp(r.b));
-    }
-  }
-
-  $('startBtn').addEventListener('click', async () => {
-    if (!vault.length || !S.zipReady || S.scanning || S.importing || S.testing) return;
-    S.stop = false; S.paused = false;
-    resetResultsUI('');
-    setControlsLocked(true);
-    try { await runScan(); }
-    catch (e) { log(`❌ Fatal scan error: ${e.message}`); setPhase('❌ Scan failed', e.message); }
-    finally { setControlsLocked(false); }
+      if (inClaudeViewer() && ext === 'cbz') { const n = document.createElement('div'); n.className = 'meta'; n.textContent = 'In this viewer CBZ files save with a .zip ending. Rename to .cbz if your reader needs it.'; list.appendChild(n); }
+      S.exportBuilt = true; S.exportStale = false; $('buildBtn').textContent = 'Build again'; $('copyManifestBtn').disabled = false;
+      toast(packs === 1 ? 'Export ready' : `${packs} packs ready`);
+      log(`Built ${packs} pack(s): ${included.length} pages.`);
+    } catch (e) { toast(`Export failed: ${e.message}`, 5000); log(`Export failed: ${e.message}`); }
+    finally { S.building = false; $('buildBtn').disabled = false; setTimeout(() => { $('buildBar').hidden = true; }, 500); }
   });
-
-  $('threshSlider').addEventListener('input', (e) => { $('threshVal').textContent = e.target.value + '%'; });
-  $('pauseBtn').addEventListener('click', () => { S.paused = !S.paused; $('pauseBtn').textContent = S.paused ? '▶️ Resume' : '⏸️ Pause'; if (S.paused) setPhase('⏸️ Paused'); });
-  $('stopBtn').addEventListener('click', () => { S.stop = true; S.paused = false; log('🛑 Stopping early…'); });
-  $('copyPromptBtn').addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(latestManifest); $('pickerStatus').textContent = '📋 Manifest copied!'; }
-    catch (e) { log(latestManifest); $('pickerStatus').textContent = '📋 Clipboard blocked — manifest printed to the console log below.'; }
+  ['layoutSelect', 'formatSelect', 'bundleSelect', 'stampPageCheck', 'exportTitleInput'].forEach((id) => $(id).addEventListener('change', markExportStale));
+  $('copyManifestBtn').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(latestReport); toast('Report copied'); }
+    catch (e) { log(latestReport); toast('Copy blocked — the report is in the technical log.'); }
   });
-  window.addEventListener('beforeunload', (e) => { if (S.scanning || S.importing) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', (e) => { if (S.scanning || S.building) { e.preventDefault(); e.returnValue = ''; } });
 
   // ───────────────────────── Self-test ─────────────────────────
-  async function runSelfTest() {
-    log('\n🧪 === RUNNING 6-STAGE ISOLATED VERIFICATION SUITE ===');
-    const c = mkCanvas(320, 480), ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 320, 480);
-    const cleanBlob = await toJpeg(c);
-    const bmp1 = await decodeBlob(cleanBlob, 'Clean.jpg'); let bmpCen = null;
+  async function selfTest() {
+    const c = mk(320, 480), ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 320, 480);
+    const blob = await toJpeg(c), bmp = await decodeBlob(blob);
     try {
-      const [w0, h0] = dims(bmp1);
-      if (w0 !== 320 || h0 !== 480) throw new Error(`Decode returned ${w0}x${h0}`);
-      log(`✅ [1/6] Clean decode & aspect ratio (${w0}x${h0})`);
-      const { w, h } = preparePage(bmp1);
-      const res = await censorPage(w, h, 0, 'censor_black', false); // threshold 0 ⇒ every zone must be censored
-      bmpCen = await decodeBlob(res.censoredBlob, 'Censored.jpg');
-      const pc = mkCanvas(1, 1), pctx = pc.getContext('2d', { willReadFrequently: true });
-      for (const [fx, fy] of [[0.5, 0.5], [0.05, 0.05], [0.95, 0.95]]) {
-        pctx.drawImage(bmpCen, Math.floor(dims(bmpCen)[0] * fx), Math.floor(dims(bmpCen)[1] * fy), 1, 1, 0, 0, 1, 1);
-        const px = pctx.getImageData(0, 0, 1, 1).data;
-        if (px[0] > 8 || px[1] > 8 || px[2] > 8) throw new Error(`Censor pixel check failed at ${fx},${fy} (RGB ${px[0]},${px[1]},${px[2]})`);
-      }
-      log(`✅ [2/6] Censor pixel overwrite verified (center + corners black, ${res.hitCount}/16 zones)`);
-    } finally { closeBmp(bmp1); closeBmp(bmpCen); }
-
-    let corruptCaught = false;
-    try { await decodeBlob(new Blob([new Uint8Array([1, 2, 3, 4, 5])]), 'corrupt.jpg'); } catch (e) { corruptCaught = true; }
-    if (!corruptCaught) throw new Error('Corrupt image was not rejected');
-    log('✅ [3/6] Corrupt image rejection verified');
-
-    const buf = await cleanBlob.arrayBuffer();
-    const h1 = await hashBuffer(buf), h2 = await hashBuffer(buf.slice(0));
-    if (h1 !== h2) throw new Error('Hash mismatch');
-    const testSpan = document.createElement('span'); testSpan.textContent = '<script>alert("xss")<\/script>"\'&.jpg';
-    if (testSpan.innerHTML.includes('<script>')) throw new Error('XSS escaping failed');
-    if (safeFile('../../evil<>.jpg').includes('/')) throw new Error('Filename sanitizing failed');
-    log(`✅ [4/6] Hostile filename escaping & content hash verified (${h1.split(':')[0]})`);
-
-    const sheets = await buildLayout([{ uid: 't', name: 't.jpg', safeName: 't.jpg', status: 'clean', activeBlob: cleanBlob }], { layout: 'grid4', stamp: true, cache: new Map() });
-    const zipBlob = await zipEntries(sheets, 'application/zip');
-    const unz = fflate.unzipSync(new Uint8Array(await zipBlob.arrayBuffer()));
-    const sheet = unz['Sheet_001.jpg'];
-    if (!sheet || sheet[0] !== 0xFF || sheet[1] !== 0xD8) throw new Error('ZIP round-trip unpack failed');
-    log(`✅ [5/6] 2x2 letterboxed grid & streaming ZIP round-trip verified (${sheet.length} bytes)`);
-
-    if (S.neural) {
-      const bctx = ensureBatch(2);
-      drawSlot(bctx, 0, c, 0, 0, 320, 480); drawSlot(bctx, 1, c, 0, 0, 160, 240);
-      const sc = await scoreSlots(2);
-      if (!(sc.length === 2 && [...sc].every((v) => Number.isFinite(v) && v >= 0 && v <= 1.001))) throw new Error('Neural batch output invalid');
-      log(`✅ [6/6] Neural model online — batched inference OK (${tf.getBackend()}; blank page score ${(sc[0] * 100).toFixed(1)}%)`);
-    } else log('✅ [6/6] Detector state: offline (fail-safe lock active)');
+      const out = mk(320, 480), octx = out.getContext('2d', { willReadFrequently: true });
+      renderPage(octx, bmp, 320, 480, 1, [{ x: 100, y: 100, w: 80, h: 80 }], 'black');
+      const px = octx.getImageData(140, 140, 1, 1).data, edge = octx.getImageData(10, 10, 1, 1).data;
+      if (px[0] > 5 || edge[0] < 240) throw new Error('cover rendering');
+      log('✓ 1/5 Cover drawn exactly inside the box, rest of page untouched');
+    } finally { closeBmp(bmp); }
+    let caught = false; try { await decodeBlob(new Blob([new Uint8Array([1, 2, 3])])); } catch (e) { caught = true; }
+    if (!caught) throw new Error('corrupt image accepted'); log('✓ 2/5 Corrupt image rejected');
+    const buf = await blob.arrayBuffer(); if (await hashBuffer(buf) !== await hashBuffer(buf.slice(0))) throw new Error('hash'); log('✓ 3/5 Duplicate fingerprint stable');
+    const z = await zipEntries([{ name: 'a.jpg', blob }]), un = fflate.unzipSync(new Uint8Array(await z.arrayBuffer()));
+    if (!un['a.jpg'] || un['a.jpg'][0] !== 0xFF) throw new Error('zip'); log('✓ 4/5 ZIP round trip');
+    // Box mapping: a fake detection at the centre of a 640×448 input must land at the centre of a 1280×896 page region.
+    const N = 2, C = 7, data = new Float32Array(C * N); data[0] = 320; data[N] = 224; data[2 * N] = 64; data[3 * N] = 32; data[4 * N] = 0.9;
+    const m = decodeYolo(data, C, N, 100, 50, 2, 2)[0];
+    if (!m || Math.abs(m.x - (100 + 288 * 2)) > 0.01 || Math.abs(m.w - 128) > 0.01 || m.cls !== 0) throw new Error('box mapping');
+    if (S.ready) {
+      const blank = mk(448, 640); blank.getContext('2d').fillStyle = '#fff'; blank.getContext('2d').fillRect(0, 0, 448, 640);
+      const d = await detectRegion(blank, 0, 0, 448, 640);
+      log(`✓ 5/5 Box mapping correct; detector on a blank page: ${d.filter((x) => x.score >= 0.28).length} finds (expected 0)`);
+    } else log('✓ 5/5 Box mapping correct (detector not loaded)');
   }
-
-  $('runTestsBtn').addEventListener('click', () => {
-    if (S.scanning || S.importing || S.testing) return;
-    S.testing = true; updateScanBtnState();
-    $('testBadge').textContent = '⏳ Testing…'; $('testBadge').className = 'badge warn';
-    runExclusive(async () => {
-      const t0 = performance.now();
-      try {
-        await runSelfTest();
-        $('testBadge').textContent = '✅ 6/6 Tests Passed'; $('testBadge').className = 'badge ok';
-        log(`🧪 All tests passed in ${(performance.now() - t0).toFixed(0)} ms.`);
-      } catch (e) { $('testBadge').textContent = '❌ Test Failed'; $('testBadge').className = 'badge err'; log('❌ Test failure: ' + e.message); }
-      finally { S.testing = false; updateScanBtnState(); }
-    });
+  $('runTestsBtn').addEventListener('click', async () => {
+    if (S.scanning || S.building) return;
+    $('testBadge').textContent = 'Running…';
+    try { await selfTest(); $('testBadge').textContent = 'All 5 checks passed'; }
+    catch (e) { $('testBadge').textContent = `Failed: ${e.message}`; log(`Self-test failed: ${e.message}`); }
   });
 
   // ───────────────────────── Boot ─────────────────────────
-  (async function boot() {
-    $('jsBadge').textContent = `✅ ${VERSION} Active`; $('jsBadge').className = 'badge ok';
-    S.zipReady = Boolean(window.fflate && fflate.Zip && fflate.ZipPassThrough && fflate.unzipSync);
-    if (!S.zipReady) log('❌ fflate ZIP library failed to load — exports disabled.');
-    renderVaultUI();
-    if (window.tf) {
-      try { tf.enableProdMode(); } catch (e) {}
-      try { await tf.ready(); } catch (e) { try { await tf.setBackend('cpu'); await tf.ready(); } catch (e2) {} }
-      // A copy of the model published next to the page is tried first (needed where outside fetches are blocked).
-      for (const u of [LOCAL_MODEL_URL, ...MODEL_URLS]) {
-        if (u === LOCAL_MODEL_URL && location.protocol === 'file:') continue;
-        try {
-          const m = await withTimeout(tf.loadLayersModel(u), 45000, 'Model download');
-          const t = tf.tidy(() => m.predict(tf.zeros([1, IN, IN, 3])));
-          const v = await t.data(); t.dispose();
-          if (v.length !== 5) throw new Error(`unexpected model output size ${v.length}`);
-          S.model = m; S.neural = true;
-          $('modelStatus').textContent = `✅ Neural AI: Online (${tf.getBackend()})`; $('modelStatus').className = 'badge ok';
-          log(`✅ ${VERSION} ready — model loaded from ${u === LOCAL_MODEL_URL ? 'this page' : new URL(u).host} on the ${tf.getBackend()} backend.`);
-          // Warm the batch shapes used by scanning so the first page isn't slow.
-          for (const n of [OVERLAP_WINDOWS.length, 16]) { const w = tf.tidy(() => m.predict(tf.zeros([n, IN, IN, 3]))); await w.data(); w.dispose(); }
-          break;
-        } catch (e) { if (u !== LOCAL_MODEL_URL) log(`⚠️ Model source failed (${new URL(u).host}): ${e.message}`); }
-      }
-    } else log('❌ TensorFlow.js failed to load.');
-    if (!S.neural) {
-      $('modelStatus').textContent = '❌ Neural AI: Offline'; $('modelStatus').className = 'badge err';
-      $('fallbackBanner').style.display = 'block';
-    }
-    renderVaultUI();
-  })();
+  renderVault();
+  if (!window.fflate || !fflate.Zip) { log('ZIP library failed to load; export will not work.'); }
+  initDetector().then(() => updateStartBtn()).catch((e) => {
+    S.engine = 'failed'; setEngine('err', 'Detector failed to load');
+    log(`Detector failed: ${e.message}`); toast(`Detector failed to load: ${e.message}`, 6000); updateStartBtn();
+  });
 })();

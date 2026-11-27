@@ -2,127 +2,199 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Manga Sanitizer v13.0</title>
-  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Manga Sanitizer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap">
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <span id="currentTime" style="display:none"></span>
-
-  <div class="card hero-card">
-    <h2>🛡️ MANGA SANITIZER <span class="omega-badge">v13.0 BATCH-ACCELERATED</span></h2>
-    <div class="badge-bar" role="status" aria-live="polite">
-      <span id="jsBadge" class="badge err">⏳ Waiting for script.js...</span>
-      <span id="modelStatus" class="badge">⏳ Loading Neural Model...</span>
-      <span id="testBadge" class="badge">🧪 Self-Test: Idle</span>
-    </div>
-
-    <div class="disclaimer-box">
-      ⚠️ <b>Important Limitation Notice:</b> Automated image classifiers are fallible experimental assistants, not a guaranteed safety filter. False negatives (missed content) and false positives can occur, especially on grayscale manga line art. <b>Always review the Live Censored &amp; Flagged Gallery below before sharing or exporting.</b>
-    </div>
-
-    <div id="fallbackBanner" class="err-box" style="display:none">
-      ❌ <b>Neural AI Model Unavailable:</b> Scanning is disabled by default for safety.
-      <label class="chk-inline"><input type="checkbox" id="fallbackOverrideCheck"><span>Allow experimental color-heuristic fallback (Not reliable content detection)</span></label>
-    </div>
-
-    <div class="row">
-      <button type="button" id="runTestsBtn" class="btn-test">🧪 Run 6-Stage Verification Test</button>
-      <button type="button" id="copyPromptBtn" class="btn-prompt">📋 Copy Export Manifest</button>
-    </div>
-
-    <div id="pickerStatus" class="diag-bar" role="status" aria-live="polite">📌 Ready! Load your manga JPEGs below or run the 6-Stage Verification Test.</div>
-
-    <label for="imgPicker" class="hl-neon">1. Add Manga JPEGs / PNGs (Content-Hash Deduplicated &amp; Sorted):</label>
-    <input type="file" id="imgPicker" multiple accept="image/*,.jpg,.jpeg,.png,.webp">
-
-    <div class="vault-box">
-      <div class="vault-header">
-        <span id="vaultTitle">🗄️ Vault: 0 pages (0.0 MB / 350 MB max)</span>
-        <button type="button" id="clearVaultBtn" class="btn-sm">🗑️ Clear Vault</button>
+<!--APP-START-->
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2.5 4.5 7v8.2c0 7.1 4.9 12.4 11.5 14.3 6.6-1.9 11.5-7.2 11.5-14.3V7z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/><rect x="10" y="12.5" width="12" height="5" rx="1.2" fill="currentColor"/></svg>
+      <div>
+        <h1>Manga Sanitizer</h1>
+        <p class="sub">Finds and covers explicit details on manga pages, right in your browser.</p>
       </div>
-      <div class="p-bar thin"><div class="p-fill" id="vaultBar"></div></div>
-      <div id="vaultFileList" class="vault-list">No pages loaded yet.</div>
+    </div>
+    <div id="engineChip" class="chip chip-wait" role="status" aria-live="polite"><span class="dot"></span><span id="engineText">Loading detector…</span></div>
+  </header>
+
+  <!-- STEP 1: PAGES -->
+  <section class="panel" aria-labelledby="h-pages">
+    <div class="panel-head">
+      <h2 id="h-pages"><span class="step">1</span>Pages</h2>
+      <div class="head-actions">
+        <span id="vaultSummary" class="meta">No pages yet</span>
+        <button type="button" id="clearVaultBtn" class="btn ghost sm" disabled>Clear all</button>
+      </div>
+    </div>
+    <label id="dropZone" class="drop" for="imgPicker">
+      <input type="file" id="imgPicker" multiple accept="image/*,.jpg,.jpeg,.png,.webp">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="drop-title">Add manga pages</span>
+      <span class="drop-note">JPG, PNG or WebP · tap to choose or drop files here · duplicates are skipped · sorted by page number</span>
+    </label>
+    <div id="importBar" class="bar thin" hidden><div class="bar-fill" id="importFill"></div></div>
+    <div id="vaultGrid" class="thumb-strip" aria-label="Loaded pages"></div>
+  </section>
+
+  <!-- STEP 2: DETECTION SETTINGS -->
+  <section class="panel" aria-labelledby="h-detect">
+    <div class="panel-head"><h2 id="h-detect"><span class="step">2</span>What to cover</h2></div>
+
+    <div class="field">
+      <span class="field-label">Detect</span>
+      <div class="chips" role="group" aria-label="Body parts to detect">
+        <label class="tog"><input type="checkbox" id="cls0" checked><span>Nipples</span></label>
+        <label class="tog"><input type="checkbox" id="cls1" checked><span>Penis</span></label>
+        <label class="tog"><input type="checkbox" id="cls2" checked><span>Vulva</span></label>
+      </div>
     </div>
 
-    <label for="exportTitleInput">2. Export Title, Layout (Aspect-Ratio Preserved) &amp; Bundle Size:</label>
-    <div class="row">
-      <input type="text" id="exportTitleInput" value="Sanitized_Manga_Pack" style="width:38%" aria-label="Export Title">
-      <select id="layoutSelect" style="width:36%" aria-label="Output Layout">
-        <option value="single" selected>📄 1 Page / JPEG</option>
-        <option value="grid4">🔲 2x2 Grid (Letterboxed)</option>
-        <option value="grid9">🎬 3x3 Sheet (Letterboxed)</option>
-        <option value="strip3">📜 3-Page Vertical Strip</option>
-      </select>
-      <select id="bundleSelect" style="width:26%" aria-label="Bundle Size">
-        <option value="99999" selected>1 Pack</option>
-        <option value="45">45 / Pack</option>
-        <option value="120">120 / Vol</option>
-      </select>
+    <div class="field">
+      <span class="field-label">Cover with</span>
+      <div class="seg" role="radiogroup" aria-label="Censor style">
+        <label><input type="radio" name="mode" value="black" checked><span>Black bar</span></label>
+        <label><input type="radio" name="mode" value="mosaic"><span>Mosaic</span></label>
+        <label><input type="radio" name="mode" value="white"><span>White bar</span></label>
+        <label><input type="radio" name="mode" value="remove"><span>Remove page</span></label>
+      </div>
     </div>
 
-    <label for="modeSelect">3. Default Flagged Action, Format &amp; Strictness (<span id="threshVal">28%</span>):</label>
-    <div class="row">
-      <select id="modeSelect" style="width:46%">
-        <option value="censor_black" selected>⬛ Censor: 16-Zone Opaque Blackout</option>
-        <option value="censor_blur">🌫️ Censor: 16-Zone Pixel Mosaic</option>
-        <option value="censor_mist">✨ Censor: 100% Opaque Whiteout</option>
-        <option value="quarantine">🚫 Quarantine (Remove Page)</option>
-      </select>
-      <select id="formatSelect" style="width:20%" aria-label="Archive Format">
-        <option value="zip" selected>.ZIP</option>
-        <option value="cbz">.CBZ</option>
-      </select>
-      <input type="range" id="threshSlider" min="10" max="75" value="28" style="width:34%" aria-label="Detection Threshold">
+    <div class="field">
+      <div class="field-row">
+        <label class="field-label" for="threshSlider">Sensitivity</label>
+        <span class="meta"><b id="threshVal">28%</b> confidence · <span id="threshHint">Balanced (recommended)</span></span>
+      </div>
+      <input type="range" id="threshSlider" min="10" max="60" value="28" step="1">
+      <div class="range-ends"><span>Catch more</span><span>Fewer false alarms</span></div>
     </div>
 
-    <div class="chk-grid">
-      <label class="chk-card"><input type="checkbox" id="regionScanCheck" checked><span><b>10-Window Scan</b> (Overlapping Regions)</span></label>
-      <label class="chk-card"><input type="checkbox" id="crispTextCheck"><span><b>Contrast Boost</b> (Optional Filter)</span></label>
-      <label class="chk-card"><input type="checkbox" id="stampPageCheck" checked><span><b>Consistent Page #s</b> (Single Stamp)</span></label>
-    </div>
+    <label class="switch">
+      <input type="checkbox" id="deepScanCheck" checked>
+      <span class="switch-ui" aria-hidden="true"></span>
+      <span><b>Deep scan</b><small>Also checks zoomed-in sections of each page. Slower, but catches small details.</small></span>
+    </label>
 
-    <button id="startBtn" class="btn-main" disabled>🚀 Start Verified Scan &amp; Live Censor</button>
-    <div class="row">
-      <button id="pauseBtn" class="btn-pause">⏸️ Pause</button>
-      <button id="stopBtn" class="btn-stop">⏹️ Stop Early</button>
-    </div>
-  </div>
+    <button type="button" id="startBtn" class="btn primary big" disabled>Add pages to start</button>
+  </section>
 
-  <div class="card">
-    <div class="dash">
-      <div class="radar-box"><canvas id="previewCanvas" width="76" height="106"></canvas></div>
-      <div class="dash-info">
-        <div id="phaseText" class="phase-title">Standby</div>
-        <div id="speedText" class="speed-text">Waiting for files...</div>
-        <div class="telemetry-grid">
-          <div class="t-box"><span class="t-lbl">SPEED</span><b id="statSpeed">0.0/s</b></div>
-          <div class="t-box clean"><span class="t-lbl">CLEAN</span><b id="statClean">0</b></div>
-          <div class="t-box flag"><span class="t-lbl">FLAGGED</span><b id="statFlag">0</b></div>
-          <div class="t-box ratio"><span class="t-lbl">SHEETS</span><b id="statSaved">0</b></div>
+  <!-- STEP 3: SCAN PROGRESS -->
+  <section id="scanPanel" class="panel" aria-labelledby="h-scan" hidden>
+    <div class="panel-head">
+      <h2 id="h-scan"><span class="step">3</span><span id="scanTitle">Scanning</span></h2>
+      <div class="head-actions">
+        <button type="button" id="pauseBtn" class="btn ghost sm">Pause</button>
+        <button type="button" id="stopBtn" class="btn ghost sm danger">Stop</button>
+      </div>
+    </div>
+    <div class="scan-row">
+      <canvas id="previewCanvas" width="120" height="170" aria-hidden="true"></canvas>
+      <div class="scan-info">
+        <div id="scanName" class="scan-name">Starting…</div>
+        <div class="bar"><div class="bar-fill" id="progressFill"></div></div>
+        <div class="stats">
+          <div><span>Scanned</span><b id="statDone">0</b></div>
+          <div><span>Flagged</span><b id="statFlag" class="warn">0</b></div>
+          <div><span>Speed</span><b id="statSpeed">–</b></div>
+          <div><span>Left</span><b id="statEta">–</b></div>
         </div>
       </div>
     </div>
-    <div class="p-bar"><div class="p-fill" id="progressFill"></div></div>
+  </section>
 
-    <!-- OPEN BY DEFAULT SO USER CAN VIEW CENSORED IMAGES LIVE WHILE SCANNING -->
-    <details open>
-      <summary style="color:#ffab00">👁️ Live Censored &amp; Flagged Inspector (<span id="flaggedCount">0</span> flagged — Updates While Scanning! Tap Image to Zoom)</summary>
-      <div id="flaggedList" class="live-censor-grid">Flagged &amp; censored pages will appear here live during the scan so you can verify them immediately.</div>
-    </details>
+  <!-- STEP 4: REVIEW -->
+  <section id="reviewPanel" class="panel" aria-labelledby="h-review" hidden>
+    <div class="panel-head">
+      <h2 id="h-review"><span class="step">4</span>Review</h2>
+      <span class="meta">Tap a page to check it, fix boxes, or keep the original.</span>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Filter pages">
+      <button type="button" role="tab" class="tab" data-filter="flagged" aria-selected="true">Covered <span id="cntFlagged">0</span></button>
+      <button type="button" role="tab" class="tab" data-filter="maybe" aria-selected="false">Maybe <span id="cntMaybe">0</span></button>
+      <button type="button" role="tab" class="tab" data-filter="removed" aria-selected="false">Removed <span id="cntRemoved">0</span></button>
+      <button type="button" role="tab" class="tab" data-filter="all" aria-selected="false">All <span id="cntAll">0</span></button>
+    </div>
+    <div id="reviewGrid" class="review-grid"></div>
+    <p id="reviewEmpty" class="empty" hidden></p>
+  </section>
 
-    <div id="downloadContainer"></div>
+  <!-- STEP 5: EXPORT -->
+  <section id="exportPanel" class="panel" aria-labelledby="h-export" hidden>
+    <div class="panel-head"><h2 id="h-export"><span class="step">5</span>Export</h2></div>
+    <div class="form-grid">
+      <div class="field"><label class="field-label" for="exportTitleInput">File name</label><input type="text" id="exportTitleInput" value="Sanitized_Manga_Pack" autocomplete="off"></div>
+      <div class="field"><label class="field-label" for="formatSelect">Format</label>
+        <select id="formatSelect"><option value="cbz" selected>CBZ (comic reader)</option><option value="zip">ZIP</option></select></div>
+      <div class="field"><label class="field-label" for="layoutSelect">Layout</label>
+        <select id="layoutSelect">
+          <option value="single" selected>1 page per image</option>
+          <option value="grid4">2×2 contact sheet</option>
+          <option value="grid9">3×3 contact sheet</option>
+          <option value="strip3">3-page vertical strip</option>
+        </select></div>
+      <div class="field"><label class="field-label" for="bundleSelect">Split into packs of</label>
+        <select id="bundleSelect"><option value="0" selected>One pack</option><option value="45">45 pages</option><option value="120">120 pages</option></select></div>
+    </div>
+    <label class="switch">
+      <input type="checkbox" id="stampPageCheck">
+      <span class="switch-ui" aria-hidden="true"></span>
+      <span><b>Page numbers</b><small>Stamps a small page number in the corner of each page.</small></span>
+    </label>
+    <div class="row">
+      <button type="button" id="buildBtn" class="btn primary">Build export</button>
+      <button type="button" id="copyManifestBtn" class="btn ghost" disabled>Copy report</button>
+    </div>
+    <div id="buildBar" class="bar thin" hidden><div class="bar-fill" id="buildFill"></div></div>
+    <div id="downloadList" class="downloads"></div>
+  </section>
 
-    <details>
-      <summary style="color:#00e676">🖼️ Final Export Sheets Preview (<span id="sheetCount">0</span> sheets)</summary>
-      <div id="galleryContainer" class="gallery-grid">Completed export sheets will appear here.</div>
-    </details>
+  <details class="panel log-panel">
+    <summary>Technical log &amp; self-test</summary>
+    <div class="row"><button type="button" id="runTestsBtn" class="btn ghost sm">Run self-test</button><span id="testBadge" class="meta"></span></div>
+    <pre id="log" role="log">Manga Sanitizer v14 console.</pre>
+  </details>
 
-    <div id="log" role="log">⚡ v13.0 Console Ready.</div>
+  <p class="footnote">Automatic detection can miss things or flag the wrong spot, especially on rough sketches or heavy screentone. Always review before you share an export. Pages never leave your device.</p>
+</div>
+
+<!-- PAGE VIEWER -->
+<div id="viewer" class="viewer" role="dialog" aria-modal="true" aria-labelledby="vTitle" hidden>
+  <div class="v-top">
+    <button type="button" id="vClose" class="icon-btn" aria-label="Close viewer"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+    <div class="v-title"><b id="vTitle">Page</b><span id="vSub" class="meta"></span></div>
+    <div class="seg small" role="radiogroup" aria-label="View">
+      <label><input type="radio" name="vview" value="censored" checked><span>Covered</span></label>
+      <label><input type="radio" name="vview" value="original"><span>Original</span></label>
+    </div>
   </div>
+  <div id="vStage" class="v-stage">
+    <canvas id="vCanvas"></canvas>
+    <div id="vLoading" class="v-loading" hidden>Loading page…</div>
+  </div>
+  <div class="v-hint" id="vHint">Tap a box to switch it off or on. Drag across the page to add your own box.</div>
+  <div class="v-bottom">
+    <button type="button" id="vPrev" class="icon-btn" aria-label="Previous page"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <div class="v-actions">
+      <button type="button" id="vUndo" class="btn ghost sm" disabled>Undo</button>
+      <div class="seg decide" role="radiogroup" aria-label="Decision for this page">
+        <label><input type="radio" name="vdecide" value="auto"><span>Use covered</span></label>
+        <label><input type="radio" name="vdecide" value="remove"><span>Remove page</span></label>
+        <label><input type="radio" name="vdecide" value="original"><span id="vOrigLabel">Keep original</span></label>
+      </div>
+    </div>
+    <button type="button" id="vNext" class="icon-btn" aria-label="Next page"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  </div>
+</div>
 
-  <script src="script.js"></script>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<!--APP-END-->
+<script src="script.js"></script>
 </body>
 </html>

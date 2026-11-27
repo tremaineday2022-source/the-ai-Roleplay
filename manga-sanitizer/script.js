@@ -52,6 +52,7 @@
   const CANVAS_FILTER_OK = typeof CanvasRenderingContext2D !== 'undefined' && 'filter' in CanvasRenderingContext2D.prototype;
   // NSFWJS MobileNetV2 classes: 0 Drawing, 1 Hentai, 2 Neutral, 3 Porn, 4 Sexy
   const FLAG_CLASSES = [1, 3, 4];
+  const LOCAL_MODEL_URL = 'model/model.json';
   const MODEL_URLS = [
     'https://cdn.jsdelivr.net/gh/infinitered/nsfwjs@v4.4.0/models/mobilenet_v2/model.json',
     'https://raw.githubusercontent.com/infinitered/nsfwjs/v4.4.0/models/mobilenet_v2/model.json',
@@ -106,6 +107,31 @@
   const xmlEsc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
   const closeBmp = (b) => { if (b && typeof b.close === 'function') b.close(); };
   const fmtMB = (b) => (b / 1048576).toFixed(b >= 10485760 ? 1 : 2);
+
+  // ───────────────────────── Saving files ─────────────────────────
+  // In a normal browser the link's href + download attribute save the file. Inside the Claude artifact
+  // viewer, direct downloads are blocked, so the click goes through its "downloads" save prompt instead.
+  const inClaudeViewer = () => Boolean(window.claude && typeof window.claude.use === 'function');
+  const viewerName = (name) => name.replace(/\.cbz$/i, '.zip'); // .cbz isn't on the viewer's allowed list
+  function wireSave(a, getBlob, getName) {
+    a.addEventListener('click', async (e) => {
+      if (!inClaudeViewer()) return;
+      e.preventDefault();
+      const blob = getBlob(); if (!blob) return;
+      let dl = null;
+      try { dl = await window.claude.use('downloads'); } catch (err) { dl = null; }
+      if (!dl) { log('⚠️ Saving files is not available in this view. Open the page in a full browser tab to download.'); return; }
+      const name = viewerName(getName());
+      try { await dl.save({ filename: name, data: blob }); log(`💾 Saved ${name}`); }
+      catch (err) {
+        const code = err && err.code;
+        if (code === 'declined') return;
+        if (code === 'host_unavailable') log('⚠️ This app cannot save files. Open the page in a browser or on a computer to download.');
+        else if (code === 'rate_limited') log('⏳ A save prompt is already open. Finish it, then try again.');
+        else log(`⚠️ Could not save ${name}: ${(err && (err.message || code)) || 'unknown error'}`);
+      }
+    });
+  }
 
   function drawContain(ctx, src, sw, sh, dx, dy, dw, dh, bg = '#000') {
     ctx.fillStyle = bg; ctx.fillRect(dx, dy, dw, dh);
@@ -397,11 +423,21 @@
       Object.entries(btns).forEach(([k, b]) => { b.setAttribute('aria-pressed', String(k === rec.status)); b.style.outline = k === rec.status ? '2px solid #fff' : 'none'; });
     };
     const row = document.createElement('div'); row.className = 'c-actions';
+    let armedRaw = null;
     [['quarantined', '🚫 Remove', '#b71c1c'], ['censored', '⬛ Keep Censored', '#1b5e20'], ['restored_raw', '⚠️ Raw Original', '#4a148c']].forEach(([status, label, bg]) => {
       const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.style.background = bg;
       b.addEventListener('click', () => {
         if (gen !== S.gen || rec.status === status) return;
-        if (status === 'restored_raw' && !confirm(`WARNING: Including the uncensored original for "${rec.name}" bypasses the safety filter and marks the export as UNVERIFIED. Proceed?`)) return;
+        if (status === 'restored_raw') {
+          // In-page two-tap confirmation (browser confirm() dialogs are blocked in some embedded viewers).
+          if (armedRaw !== b) {
+            armedRaw = b; b.textContent = '⚠️ Tap again: include UNCENSORED';
+            setTimeout(() => { if (armedRaw === b) { armedRaw = null; b.textContent = label; } }, 4000);
+            return;
+          }
+          armedRaw = null; b.textContent = label;
+          log(`⚠️ Uncensored original restored for ${rec.name}: export will be marked UNVERIFIED.`);
+        }
         rec.status = status; refresh();
         const st = bundles[bIdx];
         if (st && st.built) queueBuild(bIdx); // bundles not yet built pick up the change when they finish
@@ -541,6 +577,7 @@
       img.addEventListener('click', () => card.classList.toggle('zoomed'));
       const lbl = document.createElement('div'); lbl.textContent = `${st.title}: ${name}`; lbl.style.margin = '4px 0';
       const a = document.createElement('a'); a.href = u; a.download = name; a.className = 'dl-btn'; a.textContent = '⬇️ Save Image'; a.style.padding = '5px';
+      wireSave(a, () => blob, () => name);
       card.append(img, lbl, a); frag.appendChild(card);
     });
     st.galleryEl.textContent = ''; st.galleryEl.appendChild(frag);
@@ -585,7 +622,8 @@
     st.zipBlob = zipBlob;
     revokeUrl(st.zipUrl); st.zipUrl = makeUrl(zipBlob);
     st.btnEl.href = st.zipUrl; st.btnEl.download = `${st.title}.${st.ext}`; st.btnEl.removeAttribute('aria-disabled');
-    st.btnEl.textContent = `⬇️ Download ${st.title}.${st.ext} (${fmtMB(zipBlob.size)} MB | ${included.length} pgs${raw.length ? ' | ⚠️ UNVERIFIED' : ''})`;
+    st.btnEl.textContent = `⬇️ Download ${st.title}.${st.ext} (${fmtMB(zipBlob.size)} MB | ${included.length} pgs${raw.length ? ' | ⚠️ UNVERIFIED' : ''})` +
+      (inClaudeViewer() && st.ext === 'cbz' ? ' — saves as .zip, rename to .cbz if needed' : '');
     if (st.shareEl) st.shareEl.style.display = 'block';
     st.sheetCount = sheets.length;
     renderBundleGallery(st, sheets);
@@ -597,9 +635,10 @@
     const title = (cfg.bCount === 1 ? cfg.baseTitle : `${cfg.baseTitle}_Bundle_${bIdx + 1}`) + (partial ? '_PARTIAL' : '');
     const btnEl = document.createElement('a'); btnEl.className = 'dl-btn';
     $('downloadContainer').appendChild(btnEl);
+    wireSave(btnEl, () => bundles[bIdx] && bundles[bIdx].zipBlob, () => `${title}.${cfg.ext}`);
     const st = { idx: bIdx, title, ext: cfg.ext, layout: cfg.layout, stamp: cfg.stamp, thresh: cfg.thresh, mode: cfg.mode, multi: cfg.multi,
       detector: cfg.detector, records, built: false, cache: new Map(), urls: [], zipUrl: null, zipBlob: null, btnEl, shareEl: null, galleryEl: null, sheetCount: 0, manifest: '' };
-    if (navigator.canShare && navigator.share) {
+    if (!inClaudeViewer() && navigator.canShare && navigator.share) {
       try {
         if (navigator.canShare({ files: [new File([''], 'probe.zip', { type: 'application/zip' })] })) {
           const sh = document.createElement('button'); sh.type = 'button'; sh.className = 'share-btn'; sh.style.display = 'none';
@@ -785,7 +824,9 @@
     if (window.tf) {
       try { tf.enableProdMode(); } catch (e) {}
       try { await tf.ready(); } catch (e) { try { await tf.setBackend('cpu'); await tf.ready(); } catch (e2) {} }
-      for (const u of MODEL_URLS) {
+      // A copy of the model published next to the page is tried first (needed where outside fetches are blocked).
+      for (const u of [LOCAL_MODEL_URL, ...MODEL_URLS]) {
+        if (u === LOCAL_MODEL_URL && location.protocol === 'file:') continue;
         try {
           const m = await withTimeout(tf.loadLayersModel(u), 45000, 'Model download');
           const t = tf.tidy(() => m.predict(tf.zeros([1, IN, IN, 3])));
@@ -793,11 +834,11 @@
           if (v.length !== 5) throw new Error(`unexpected model output size ${v.length}`);
           S.model = m; S.neural = true;
           $('modelStatus').textContent = `✅ Neural AI: Online (${tf.getBackend()})`; $('modelStatus').className = 'badge ok';
-          log(`✅ ${VERSION} ready — model loaded from ${new URL(u).host} on the ${tf.getBackend()} backend.`);
+          log(`✅ ${VERSION} ready — model loaded from ${u === LOCAL_MODEL_URL ? 'this page' : new URL(u).host} on the ${tf.getBackend()} backend.`);
           // Warm the batch shapes used by scanning so the first page isn't slow.
           for (const n of [OVERLAP_WINDOWS.length, 16]) { const w = tf.tidy(() => m.predict(tf.zeros([n, IN, IN, 3]))); await w.data(); w.dispose(); }
           break;
-        } catch (e) { log(`⚠️ Model source failed (${new URL(u).host}): ${e.message}`); }
+        } catch (e) { if (u !== LOCAL_MODEL_URL) log(`⚠️ Model source failed (${new URL(u).host}): ${e.message}`); }
       }
     } else log('❌ TensorFlow.js failed to load.');
     if (!S.neural) {
